@@ -376,7 +376,7 @@ wheels = [
 
 [[package]]
 name = "cloud-sql-python-connector"
-version = "1.24.1"
+version = "1.24.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -386,9 +386,9 @@ dependencies = [
     { name = "google-cloud-sql" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c3/e9/351cc4aba0393fd8838ad96ea3c074670734c744294f60233e3a0f45f3c3/cloud_sql_python_connector-1.24.1.tar.gz", hash = "sha256:d9119c3388d6ee0bc10a358f634748809be4133dc42784ff1d61e205fbfa37f8", size = 72263, upload-time = "2026-11-23T22:36:22.379Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ce/95/b7301651177d946aff48742a539a0cc050904e7c7f644c0d9967e39131cd/cloud_sql_python_connector-1.24.2.tar.gz", hash = "sha256:afb90dde1520502425da7f9c974851f0da81f6b4e562733951a2d7a17dc859b4", size = 74171, upload-time = "2026-12-03T00:30:51.764Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/e5/4472bd4744cfc46ef991112cb24415d4d54a670e88fe4b0a85636c6996ad/cloud_sql_python_connector-1.24.1-py3-none-any.whl", hash = "sha256:372607465f6e3120d3f5a72c8fcc6104c528ad67c94b8ef68b41b7c22979a1a8", size = 70639, upload-time = "2026-11-23T22:36:21.157Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/3c/13b7a27d15ab80e5fecb5c0aa99e876e898f325180a7689161961033e9ff/cloud_sql_python_connector-1.24.2-py3-none-any.whl", hash = "sha256:b3afae82e27ba8fb23b8e3624668865303c39fc99d43bf605a8f7673ca94664a", size = 72376, upload-time = "2026-12-03T00:30:50.577Z" },
 ]
 
 [[package]]
@@ -585,7 +585,7 @@ grpc = [
 
 [[package]]
 name = "google-api-python-client"
-version = "2.202.0"
+version = "2.204.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-api-core" },
@@ -594,22 +594,22 @@ dependencies = [
     { name = "httplib2" },
     { name = "uritemplate" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/22/59/70df770dd367e268f0382fc98c6976d1e210e47351f263cced5b95989ee0/google_api_python_client-2.202.0.tar.gz", hash = "sha256:ae126c8e91f43c331e23dbd83bc4a8075699dd48089cebc7295f6ab2f5850fc5", size = 16541462, upload-time = "2026-11-10T14:27:35.639Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/6c/6682024ff27fe08464f0f51e03d37cfa48dbdaf718fc2982ce6ae2fb1889/google_api_python_client-2.204.0.tar.gz", hash = "sha256:383e30162a18d39854ef119163b624cf31ae40473842ccc5baed2375c67abafd", size = 16639914, upload-time = "2026-12-08T15:56:21.393Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/a3/023b1fe763bd91cfd43aa2c2960a0f1620f0a4c184bbbfc3e3f6fdc31b06/google_api_python_client-2.202.0-py3-none-any.whl", hash = "sha256:aaa90064c9bb642ff1d065b22ca8958a2cb6e345909cefe70d0e5452fc50e08b", size = 17148227, upload-time = "2026-11-10T14:27:32.918Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/7a/d694b7b8395ba29865e073804e72e06482daf769c66401e21769838b531c/google_api_python_client-2.204.0-py3-none-any.whl", hash = "sha256:761695192bc44ae7709cfe81fe198ffb586183419357d44488a16d735cd3f3da", size = 17241947, upload-time = "2026-12-08T15:56:18.767Z" },
 ]
 
 [[package]]
 name = "google-auth"
-version = "2.63.1"
+version = "2.63.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "pyasn1-modules" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/35/0e/e8125c650f126f8703feabca892277f258af7c761fd93f7d51a404e56d75/google_auth-2.63.1.tar.gz", hash = "sha256:f69f387dba9abe536fec87483a749485f2ef0c81bfa79f609d9873e57054a1a5", size = 409098, upload-time = "2026-11-21T20:36:15.511Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/41/84/626b7490c8e5a102f99c0c343caeaed4315be41053e675efc6b7338d6ff2/google_auth-2.63.4.tar.gz", hash = "sha256:4433d2eeadee8c4bb5b5f5bdb3f22ee73ce6f8f27f9befd9519732c49a54cc1d", size = 439797, upload-time = "2026-12-08T21:07:32.815Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/21/868ddea6de119b3e47ee0ae8de70bffabb6c0fe8a6f395ea62bdfb2ec062/google_auth-2.63.1-py3-none-any.whl", hash = "sha256:3c977ca57114a302c2589f3a24be7ca1b6862d30da7619f4230a78809f58a0e9", size = 271264, upload-time = "2026-11-21T20:36:13.886Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/7b/6583b9f46ac3b9f359445d5ce1fee773ed4ed106acb098743cf6f19561a9/google_auth-2.63.4-py3-none-any.whl", hash = "sha256:9d8b9b1601b836645c6a98d64a04bfff435025753574f83d4bce9f228a8c0a62", size = 280693, upload-time = "2026-12-08T21:07:31.424Z" },
 ]
 
 [[package]]
@@ -627,7 +627,7 @@ wheels = [
 
 [[package]]
 name = "google-cloud-secret-manager"
-version = "2.32.0"
+version = "2.34.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-api-core", extra = ["grpc"] },
@@ -637,9 +637,9 @@ dependencies = [
     { name = "proto-plus" },
     { name = "protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/09/02/472bdf6b83f78a9dfce9530811f3df0a1f5e3cb83ac631d2d82037fc21ea/google_cloud_secret_manager-2.32.0.tar.gz", hash = "sha256:104635f69f094f717caf0b68adf623f0f0cf7b3236dcba12d3a503e8637017e8", size = 286123, upload-time = "2026-11-05T18:40:19.95Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a8/b5/e0860433aff0712e8763380ca614433d2cb76c4ed61be155039fb274de38/google_cloud_secret_manager-2.34.0.tar.gz", hash = "sha256:c984bc48ae7ccdb2d2529746223c12398996e63cbe510341f56389c9897e8120", size = 350289, upload-time = "2026-12-07T19:50:20.91Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/b7/b4fcf7d01d9deb3162975fef788845cf45fd2c923e4544aa9904a184c248/google_cloud_secret_manager-2.32.0-py3-none-any.whl", hash = "sha256:74eb64fb0bcdd7369ba95b17685860900cfbd2c07a2a8c043680cb25a1197860", size = 230048, upload-time = "2026-11-05T18:39:33.09Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/53/ac44dec8f1a99703dea676eb2bf4d559ba3df292a4606e05f67ee4fca16b/google_cloud_secret_manager-2.34.0-py3-none-any.whl", hash = "sha256:e6ef56ee1965e301822b8b873df947bdbcebeb4b99e7fd7f1576dd014f80b2f6", size = 284593, upload-time = "2026-12-07T19:49:49.677Z" },
 ]
 
 [[package]]
@@ -936,15 +936,15 @@ wheels = [
 
 [[package]]
 name = "pg8000"
-version = "1.31.7"
+version = "1.31.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "python-dateutil" },
     { name = "scramp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/71/80/1f54a06654f8cfefc7492af2f88a1f3e85f70ebce09fceebd03e80c12bb8/pg8000-1.31.7.tar.gz", hash = "sha256:48ea744b5f74ca8efc22cbe6e46d49b913ceaf75cf9c9f008ecbfea7fa83eddf", size = 122460, upload-time = "2026-11-29T19:07:44.443Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6f/b0/487dce1bc2e41bd8b8ad09d0f28c8e19fe2a85a8c9acfd1b050c729e076b/pg8000-1.31.8.tar.gz", hash = "sha256:15708af736c94f3949595b34001affb63b7e3b168ff933d019fbc4e0582dbad3", size = 122712, upload-time = "2026-12-03T22:19:18.702Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/21/e770e6211d069d5a4b3d1003743596f12942efa93ebbac32fc85679f12a7/pg8000-1.31.7-py3-none-any.whl", hash = "sha256:cdf420e9bdfb5d20950abe67e199792368b71cf39b19ea8a79cf592cc5cf4de2", size = 58733, upload-time = "2026-11-29T19:07:43.041Z" },
+    { url = "https://files.pythonhosted.org/packages/47/c7/9d56b5588edc99deafa5944addc1911de9ad2df8efa48e8fe5c2902ffab1/pg8000-1.31.8-py3-none-any.whl", hash = "sha256:81835b63d39f84a4b8aa8b2f1ae512c25cbc167f9dc361daf9755f7fb8e66a21", size = 58770, upload-time = "2026-12-03T22:19:16.371Z" },
 ]
 
 [[package]]
