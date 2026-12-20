@@ -257,20 +257,22 @@ tools:
     kind: postgres-sql
     source: weatherbot-pg
     description: |
-      Aggregate stats (min / max / avg / count + total for cumulative
-      measurements like rain) over a date range, grouped by sensor.
-      Use for "weather last week", "how hot did the pool get this month",
-      "how much rain fell in June".
+      Aggregate stats (min / max / avg / count) over a date range, grouped
+      by sensor. Use for "weather last week", "how hot did the pool get
+      this month", "average humidity yesterday".
+
+      NOT for rainfall amounts: use rain_total. The rain sensors are
+      running counters sampled every few minutes, so neither their sum nor
+      their average over a window is a rainfall.
 
       Optional filters (same as latest_observation) scope the aggregation:
         - location           ("Pool", "Outdoor", ...)
         - measurement_type   ("temperature", "rain_total", "wind_gust", ...)
         - station_id
 
-      Returns one row per matching sensor. For rain-style measurements
-      (measurement_type ending in "_total"), the `total` column is the
-      sum of values across the window; for everything else, treat the
-      total as informational only.
+      Returns one row per matching sensor. `total_value` is the plain sum
+      of the readings in the window; it is informational only and is never
+      a rainfall total (see rain_total).
     parameters:
       - name: from_ts
         type: string
@@ -322,6 +324,76 @@ tools:
        GROUP BY s.sensor_id, s.display_name, s.physical_location,
                 s.measurement_type, s.unit
        ORDER BY s.physical_location, s.measurement_type, s.display_name
+
+  rain_total:
+    kind: postgres-sql
+    source: weatherbot-pg
+    description: |
+      Rainfall in inches between two UTC timestamps. THE tool for every
+      "how much rain" question: today, yesterday, since Monday, last week,
+      during a storm. Also answers "when did it last rain" within a window.
+
+      Computed from the rain gauge's cumulative counter as the sum of its
+      positive increments inside the window, so it is right across
+      midnight, across any number of days, and across counter resets. Do
+      not derive rainfall from the other rain sensors (hourly / daily /
+      weekly / monthly / yearly / event counters) or by subtracting or
+      adding values yourself.
+
+      Returns one row:
+        - rain_inches             rainfall in the window
+        - reading_count           gauge readings in the window. ZERO means
+                                  the gauge has NO DATA there, which is
+                                  not the same as no rain: say there is no
+                                  rain data for that period.
+        - first_reading_at, last_reading_at   (UTC) the span actually covered
+        - last_rain_at            (UTC) last increment in the window, or null
+        - gauge_first_reading_at  (UTC) when this gauge started reporting;
+                                  nothing earlier exists
+        - gauge_notes             calibration and data-quality caveats for
+                                  the gauge. Surface them when they bear on
+                                  the answer.
+    parameters:
+      - name: from_ts
+        type: string
+        description: Inclusive lower bound (ISO 8601 UTC).
+      - name: to_ts
+        type: string
+        description: Exclusive upper bound (ISO 8601 UTC). May be in the future ("today so far").
+    statement: |
+      WITH gauge AS (
+        SELECT s.sensor_id, s.notes
+          FROM sensors s
+         WHERE s.awn_field_name = 'totalrainin'
+           AND s.is_active
+           AND s.reliable
+      ), readings AS (
+        -- Start 30 minutes early so the first in-window reading has a
+        -- predecessor to difference against; only in-window rows count.
+        SELECT r.observed_at,
+               r.value - lag(r.value) OVER (
+                 PARTITION BY r.sensor_id ORDER BY r.observed_at) AS delta
+          FROM sensor_readings r
+          JOIN gauge g ON g.sensor_id = r.sensor_id
+         WHERE r.observed_at >= $1::timestamptz - interval '30 minutes'
+           AND r.observed_at <  $2::timestamptz
+           AND r.is_estimated = false
+      )
+      SELECT round(COALESCE(sum(delta) FILTER (
+                     WHERE delta > 0 AND observed_at >= $1::timestamptz), 0)::numeric, 2)
+                                                                  AS rain_inches,
+             count(*) FILTER (WHERE observed_at >= $1::timestamptz) AS reading_count,
+             min(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
+                                                                  AS first_reading_at,
+             max(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
+                                                                  AS last_reading_at,
+             max(observed_at) FILTER (
+               WHERE delta > 0 AND observed_at >= $1::timestamptz) AS last_rain_at,
+             (SELECT min(r2.observed_at)
+                FROM sensor_readings r2
+                JOIN gauge g2 ON g2.sensor_id = r2.sensor_id)     AS gauge_first_reading_at,
+             (SELECT notes FROM gauge LIMIT 1)                    AS gauge_notes
+        FROM readings
 
   # Note: resolve_local_time (local→UTC conversion) is a CLIENT-SIDE tool,
   # not a toolbox tool — it's pure datetime arithmetic with no DB dependency,
