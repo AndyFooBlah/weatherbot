@@ -392,8 +392,15 @@ def upsert_station(
             longitude = longitude if longitude is not None else gc[0]
             latitude = latitude if latitude is not None else gc[1]
 
-    # AWN doesn't reliably surface timezone in /devices; leave NULL if absent.
-    tz_str = info.get("timezone") if isinstance(info.get("timezone"), str) else None
+    # AWN's /devices `info` carries no timezone, but `lastData.tz` does (an
+    # IANA name). A NULL stations.timezone silently empties every
+    # `AT TIME ZONE st.timezone` day filter downstream, so take it from
+    # wherever AWN offers it; COALESCE in the upsert keeps a value once set.
+    tz_str = next(
+        (v for v in (info.get("timezone"), last_data.get("tz"))
+         if isinstance(v, str) and v),
+        None,
+    )
 
     last_ts_ms = last_data.get("dateutc")
     last_seen = (
@@ -415,6 +422,9 @@ def upsert_station(
               latitude      = COALESCE(EXCLUDED.latitude,  stations.latitude),
               longitude     = COALESCE(EXCLUDED.longitude, stations.longitude),
               timezone      = COALESCE(EXCLUDED.timezone,  stations.timezone),
+              -- A device can be listed before its first observation, which
+              -- inserts the row with a NULL first_seen_at; fill it once.
+              first_seen_at = COALESCE(stations.first_seen_at, EXCLUDED.first_seen_at),
               last_seen_at  = GREATEST(stations.last_seen_at, EXCLUDED.last_seen_at),
               metadata      = EXCLUDED.metadata
             """,

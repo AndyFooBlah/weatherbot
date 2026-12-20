@@ -44,6 +44,7 @@ SENSOR_CATALOG: dict[str, tuple[str, str, str]] = {
     "solarradiation":  ("solar_radiation",    "W/m²",     "solar radiation"),
     "uv":              ("uv_index",           "UV",       "UV index"),
     "battout":         ("battery",            "ok",       "battery (outdoor)"),
+    "battrain":        ("battery",            "ok",       "battery (rain gauge)"),
 
     # ────────────── PM2.5 puck (outdoor) ───────────────────────────────
     "pm25":            ("pm25",               "µg/m³",    "PM2.5"),
@@ -58,6 +59,14 @@ SENSOR_CATALOG: dict[str, tuple[str, str, str]] = {
     "dewpointin":      ("dew_point",          "°F",       "dew point"),
     "feelslikein":     ("feels_like",         "°F",       "feels-like"),
     "battin":          ("battery",            "ok",       "battery (indoor probe)"),
+
+    # ────────────── Aux channel 1 (temperature only) ───────────────────
+    # Reported from 2026-09-25 but missing here until issue #67, so those
+    # readings lived only in polls.raw (migration 007 backfilled them).
+    # Any aux channel a console starts reporting needs an entry here, or
+    # its readings never reach sensor_readings.
+    "temp1f":          ("temperature",        "°F",       "temperature"),
+    "batt1":           ("battery",            "ok",       "battery (aux 1)"),
 
     # ────────────── Aux channel 2 (garage, on Andy's setup) ────────────
     "temp2f":          ("temperature",        "°F",       "temperature"),
