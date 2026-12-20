@@ -161,12 +161,15 @@ def fill_gaps(
             # Diurnal interpolation only makes sense for continuous
             # measurements. Excluded: battery (a status flag — synthetic
             # battery rows are noise, and 0→0 "estimates" carry no
-            # information) and wind_direction (circular 0–360°; linear
-            # interpolation across the 359°→1° wrap is simply wrong).
+            # information), wind_direction (circular 0–360°; linear
+            # interpolation across the 359°→1° wrap is simply wrong), and
+            # rain (rain_rate / rain_total are event-driven counters with
+            # no daily shape; an interpolated rainfall is an invented one).
             cur.execute(
                 "SELECT sensor_id, display_name FROM sensors "
                 "WHERE is_active AND reliable "
-                "  AND measurement_type NOT IN ('battery', 'wind_direction') "
+                "  AND measurement_type NOT IN "
+                "      ('battery', 'wind_direction', 'rain_rate', 'rain_total') "
                 "ORDER BY physical_location, display_name"
             )
         targets = cur.fetchall()

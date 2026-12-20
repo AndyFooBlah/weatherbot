@@ -68,10 +68,13 @@ export PGPASSWORD="${DB_PASSWORD}"
 psql_run() {
   # station_mac feeds the :'station_mac' seed rows in db/migrations/ — the
   # station MAC lives only in (gitignored) infra/env.sh, never in the SQL.
+  # rain_station_mac is the optional second console (migration 007); empty
+  # means "no second station" and those parts of the migration are skipped.
   psql -h 127.0.0.1 -p "${PROXY_PORT}" \
        -U "${SQL_DB_USER}" -d "${SQL_DB_NAME}" \
        -v ON_ERROR_STOP=1 \
-       -v station_mac="${STATION_MAC:?STATION_MAC not set — source infra/env.sh}" "$@"
+       -v station_mac="${STATION_MAC:?STATION_MAC not set — source infra/env.sh}" \
+       -v rain_station_mac="${RAIN_STATION_MAC:-}" "$@"
 }
 
 # --- 1. Bootstrap schema -----------------------------------------------
