@@ -45,35 +45,25 @@ INSTANCE_SA="$(gcloud sql instances describe "${SQL_INSTANCE}" \
 gsutil iam ch "serviceAccount:${INSTANCE_SA}:roles/storage.objectAdmin" \
   "${BUCKET}" >/dev/null
 
-# ─── 2. Server-side export of prod DB ────────────────────────────────
-echo "  → exporting ${SQL_DB_NAME} to ${EXPORT_URI} (a few minutes)..."
-gcloud sql export sql "${SQL_INSTANCE}" "${EXPORT_URI}" \
-  --database="${SQL_DB_NAME}" --quiet
-
-# ─── 3. Recreate eval DB and import ──────────────────────────────────
-if gcloud sql databases describe "${EVAL_DB}" \
-     --instance="${SQL_INSTANCE}" >/dev/null 2>&1; then
-  echo "  → dropping existing ${EVAL_DB}"
-  gcloud sql databases delete "${EVAL_DB}" \
-    --instance="${SQL_INSTANCE}" --quiet
-fi
-echo "  → creating ${EVAL_DB}"
-gcloud sql databases create "${EVAL_DB}" --instance="${SQL_INSTANCE}" --quiet
-
-echo "  → importing snapshot into ${EVAL_DB} (a few minutes)..."
-gcloud sql import sql "${SQL_INSTANCE}" "${EXPORT_URI}" \
-  --database="${EVAL_DB}" --user="${SQL_DB_USER}" --quiet
-
-echo "  → deleting snapshot object"
-gsutil rm "${EXPORT_URI}" >/dev/null
-
-# ─── 4. Proxy up for the transform phase ─────────────────────────────
+# ─── 2. Proxy up (needed for the forced drop and the transform phase) ─
 PROXY_PORT="${PROXY_PORT:-15435}"
 PROXY_LOG="$(mktemp -t weatherbot-eval-proxy.XXXXXX.log)"
 cloud-sql-proxy --quota-project "${PROJECT_ID}" --port "${PROXY_PORT}" \
   "${CONNECTION_NAME}" >"${PROXY_LOG}" 2>&1 &
 PROXY_PID=$!
-trap 'kill "${PROXY_PID}" 2>/dev/null || true' EXIT
+
+# The export is a full copy of the prod database. Remove it on ANY exit,
+# not only on success: a run that died after the export used to leave the
+# dump in the bucket indefinitely.
+EXPORTED=0
+cleanup() {
+  kill "${PROXY_PID}" 2>/dev/null || true
+  if [[ "${EXPORTED}" == 1 ]]; then
+    gsutil -q rm "${EXPORT_URI}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 for _ in $(seq 1 30); do
   (echo > "/dev/tcp/127.0.0.1/${PROXY_PORT}") 2>/dev/null && break
   sleep 0.5
@@ -82,6 +72,32 @@ done
 DB_PASSWORD="$(gcloud secrets versions access latest --secret="${SECRET_DB_PASSWORD}")"
 PSQL=(psql -h 127.0.0.1 -p "${PROXY_PORT}" -U "${SQL_DB_USER}" -d "${EVAL_DB}" \
       -X -v ON_ERROR_STOP=1)
+
+# ─── 3. Server-side export of prod DB ────────────────────────────────
+echo "  → exporting ${SQL_DB_NAME} to ${EXPORT_URI} (a few minutes)..."
+EXPORTED=1
+gcloud sql export sql "${SQL_INSTANCE}" "${EXPORT_URI}" \
+  --database="${SQL_DB_NAME}" --quiet
+
+# ─── 4. Recreate eval DB and import ──────────────────────────────────
+# `gcloud sql databases delete` is a plain DROP DATABASE, which fails while
+# anything is connected — and the eval toolbox keeps a pooled connection
+# open. DROP ... WITH (FORCE) (Postgres 13+) terminates those sessions as
+# part of the drop, so there is no window for the pool to reconnect in.
+echo "  → dropping existing ${EVAL_DB} (forced: closes the eval toolbox's connections)"
+PGPASSWORD="${DB_PASSWORD}" psql -h 127.0.0.1 -p "${PROXY_PORT}" \
+  -U "${SQL_DB_USER}" -d postgres -X -q -v ON_ERROR_STOP=1 \
+  -c "DROP DATABASE IF EXISTS \"${EVAL_DB}\" WITH (FORCE);"
+echo "  → creating ${EVAL_DB}"
+gcloud sql databases create "${EVAL_DB}" --instance="${SQL_INSTANCE}" --quiet
+
+echo "  → importing snapshot into ${EVAL_DB} (a few minutes)..."
+gcloud sql import sql "${SQL_INSTANCE}" "${EXPORT_URI}" \
+  --database="${EVAL_DB}" --user="${SQL_DB_USER}" --quiet
+
+echo "  → deleting snapshot object"
+gsutil -q rm "${EXPORT_URI}"
+EXPORTED=0
 
 # ─── 5. Whole-day time shift across every timestamptz column ─────────
 echo "  → time-shifting all timestamptz columns (whole days)..."
@@ -97,21 +113,26 @@ BEGIN
   RAISE NOTICE 'newest reading %, shifting all timestamps by % days',
     prod_max, shift_days;
 
-  FOR rec IN
-    SELECT c.table_name, c.column_name
-      FROM information_schema.columns c
-      JOIN pg_class pc ON pc.relname = c.table_name
-      JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-                          AND pn.nspname = c.table_schema
-     WHERE c.table_schema = 'public'
-       AND c.data_type = 'timestamp with time zone'
-       AND pc.relkind = 'r'          -- real tables only, not views
-  LOOP
-    EXECUTE format(
-      'UPDATE %I SET %I = %I + make_interval(days => %s) WHERE %I IS NOT NULL',
-      rec.table_name, rec.column_name, rec.column_name, shift_days,
-      rec.column_name);
-  END LOOP;
+  -- A snapshot taken from a live prod database is already current, so the
+  -- shift is usually 0 days. Skip the loop then: "+ 0 days" still rewrites
+  -- every row of every table (millions of rows, minutes of work, bloat).
+  IF shift_days <> 0 THEN
+    FOR rec IN
+      SELECT c.table_name, c.column_name
+        FROM information_schema.columns c
+        JOIN pg_class pc ON pc.relname = c.table_name
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+                            AND pn.nspname = c.table_schema
+       WHERE c.table_schema = 'public'
+         AND c.data_type = 'timestamp with time zone'
+         AND pc.relkind = 'r'          -- real tables only, not views
+    LOOP
+      EXECUTE format(
+        'UPDATE %I SET %I = %I + make_interval(days => %s) WHERE %I IS NOT NULL',
+        rec.table_name, rec.column_name, rec.column_name, shift_days,
+        rec.column_name);
+    END LOOP;
+  END IF;
 
   CREATE TABLE IF NOT EXISTS eval_meta (
     seeded_at        timestamptz NOT NULL DEFAULT now(),
