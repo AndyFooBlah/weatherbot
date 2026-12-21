@@ -222,7 +222,7 @@ jobs:
             - Do not skip, weaken or delete tests or type checks, and do not edit anything under .github/.
             - Never run anything that calls paid external APIs (evals, live model calls, deploys). Never print, write or commit secrets.
             - If the update is truly incompatible and cannot reasonably be fixed, write a short explanation to ${{ runner.temp }}/fixer-giveup.md and stop.
-            - Append one line to the project journal (JOURNAL.md in the root, or docs/journal.md if that is the journal): `- <UTC timestamp like 2026-11-08T18:05Z> [step] deps-fixer: <what broke and what you changed> (PR #${{ matrix.pr }}).`
+            - If this repo has a project journal file (JOURNAL.md in the root, or docs/journal.md), append one line to it: `- <UTC timestamp like 2026-11-08T18:05Z> [step] deps-fixer: <what broke and what you changed> (PR #${{ matrix.pr }}).` If it has neither, the journal is kept outside the repo: do not create one.
             - Leave your changes uncommitted; the workflow commits and pushes them.
       - name: Commit, push, re-run CI
         if: steps.pr.outputs.attempts < steps.pr.outputs.max
@@ -335,7 +335,7 @@ jobs:
             - Smallest change that removes the vulnerable versions and keeps CI green. Do not skip, weaken or delete tests, and do not edit anything under .github/.
             - Never run anything that calls paid external APIs (evals, live model calls, deploys). Never print, write or commit secrets.
             - If a package cannot be upgraded safely, leave it and explain why in ${{ runner.temp }}/fixer-notes.md.
-            - Append one line to the project journal (JOURNAL.md in the root, or docs/journal.md if that is the journal): `- <UTC timestamp like 2026-11-08T18:05Z> [step] deps-fixer: <what you upgraded>.`
+            - If this repo has a project journal file (JOURNAL.md in the root, or docs/journal.md), append one line to it: `- <UTC timestamp like 2026-11-08T18:05Z> [step] deps-fixer: <what you upgraded>.` If it has neither, the journal is kept outside the repo: do not create one.
             - Leave your changes uncommitted; the workflow commits them and opens the PR.
       - name: Open the PR and run CI
         run: |
