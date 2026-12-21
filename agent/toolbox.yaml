@@ -340,14 +340,26 @@ tools:
       weekly / monthly / yearly / event counters) or by subtracting or
       adding values yourself.
 
+      Water that was not rain is left out: counter increments that fall in
+      a rain exclusion window (tip tests, calibration pours; see
+      list_rain_exclusions) are not counted in rain_inches. The console's
+      own counters still include that water, which is one more reason not
+      to use them.
+
       Returns one row:
-        - rain_inches             rainfall in the window
+        - rain_inches             rainfall in the window, exclusions
+                                  already left out. This is the answer;
+                                  never add excluded_inches back.
+        - excluded_inches         water in the window that was NOT rain
+                                  and is not in rain_inches (0 if none)
+        - excluded_reasons        what that water was, or null
         - reading_count           gauge readings in the window. ZERO means
                                   the gauge has NO DATA there, which is
                                   not the same as no rain: say there is no
                                   rain data for that period.
         - first_reading_at, last_reading_at   (UTC) the span actually covered
-        - last_rain_at            (UTC) last increment in the window, or null
+        - last_rain_at            (UTC) last rain increment in the window
+                                  (excluded water does not count), or null
         - gauge_first_reading_at  (UTC) when this gauge started reporting;
                                   nothing earlier exists
         - gauge_notes             calibration and data-quality caveats for
@@ -378,22 +390,70 @@ tools:
          WHERE r.observed_at >= $1::timestamptz - interval '30 minutes'
            AND r.observed_at <  $2::timestamptz
            AND r.is_estimated = false
+      ), increments AS (
+        -- An increment belongs to the reading that first shows it. It is
+        -- not rain when that reading falls in an exclusion window
+        -- (from_ts exclusive, to_ts inclusive; see migration 009).
+        SELECT rd.observed_at, rd.delta,
+               (SELECT x.reason
+                  FROM rain_exclusions x
+                 WHERE rd.observed_at >  x.from_ts
+                   AND rd.observed_at <= x.to_ts
+                 ORDER BY x.from_ts
+                 LIMIT 1) AS excluded_reason
+          FROM readings rd
       )
       SELECT round(COALESCE(sum(delta) FILTER (
-                     WHERE delta > 0 AND observed_at >= $1::timestamptz), 0)::numeric, 2)
+                     WHERE delta > 0 AND excluded_reason IS NULL
+                       AND observed_at >= $1::timestamptz), 0)::numeric, 2)
                                                                   AS rain_inches,
+             round(COALESCE(sum(delta) FILTER (
+                     WHERE delta > 0 AND excluded_reason IS NOT NULL
+                       AND observed_at >= $1::timestamptz), 0)::numeric, 2)
+                                                                  AS excluded_inches,
+             string_agg(DISTINCT excluded_reason, '; ') FILTER (
+                     WHERE delta > 0 AND excluded_reason IS NOT NULL
+                       AND observed_at >= $1::timestamptz)        AS excluded_reasons,
              count(*) FILTER (WHERE observed_at >= $1::timestamptz) AS reading_count,
              min(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
                                                                   AS first_reading_at,
              max(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
                                                                   AS last_reading_at,
              max(observed_at) FILTER (
-               WHERE delta > 0 AND observed_at >= $1::timestamptz) AS last_rain_at,
+               WHERE delta > 0 AND excluded_reason IS NULL
+                 AND observed_at >= $1::timestamptz)              AS last_rain_at,
              (SELECT min(r2.observed_at)
                 FROM sensor_readings r2
                 JOIN gauge g2 ON g2.sensor_id = r2.sensor_id)     AS gauge_first_reading_at,
              (SELECT notes FROM gauge LIMIT 1)                    AS gauge_notes
-        FROM readings
+        FROM increments
+
+  list_rain_exclusions:
+    kind: postgres-sql
+    source: weatherbot-pg
+    description: |
+      Periods when water through the rain gauge was NOT rain (tip tests,
+      calibration pours) and is therefore left out of rain_total. Use it
+      only when the user asks what was excluded from a rain figure, or
+      why a total differs from the console's display. You do not need it
+      to answer "how much rain": rain_total already applies these and
+      reports excluded_inches itself.
+
+      Returns one row per exclusion window that overlaps the range:
+      exclusion_id, from_ts, to_ts (UTC), reason, source, created_at.
+    parameters:
+      - name: from_ts
+        type: string
+        description: Inclusive lower bound (ISO 8601 UTC).
+      - name: to_ts
+        type: string
+        description: Exclusive upper bound (ISO 8601 UTC).
+    statement: |
+      SELECT exclusion_id, from_ts, to_ts, reason, source, created_at
+        FROM rain_exclusions
+       WHERE to_ts   >  $1::timestamptz
+         AND from_ts <  $2::timestamptz
+       ORDER BY from_ts
 
   # Note: resolve_local_time (local→UTC conversion) is a CLIENT-SIDE tool,
   # not a toolbox tool — it's pure datetime arithmetic with no DB dependency,
