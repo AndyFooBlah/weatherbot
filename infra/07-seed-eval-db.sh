@@ -151,6 +151,20 @@ echo "  → applying synthetic fixtures..."
 PGPASSWORD="${DB_PASSWORD}" "${PSQL[@]}" \
   -f "${ROOT_DIR}/db/eval_fixtures.sql"
 
+# ─── 6b. Estimates for the fixture gap ───────────────────────────────
+# The estimate eval cases need a recent day with both measured and
+# estimated readings. Prod only has estimates where `fill-gaps --apply`
+# was run by hand, which may be months ago, so fill the fixture sensor's
+# recent gaps here, with the same code prod uses.
+F1_SENSOR="$(PGPASSWORD="${DB_PASSWORD}" "${PSQL[@]}" -tA \
+  -c "SELECT detail->>'sensor_id' FROM eval_fixtures WHERE fixture_id = 'F1_outdoor_gap'")"
+if [[ -n "${F1_SENSOR}" ]]; then
+  echo "  → estimating the fixture sensor's recent gaps (fill-gaps --apply on ${EVAL_DB})..."
+  (cd "${ROOT_DIR}/ingest" && SQL_DB_NAME="${EVAL_DB}" \
+     uv run --quiet weatherbot fill-gaps --sensor "${F1_SENSOR}" --days 10 --apply \
+     | grep -E '^\[APPLIED\]' || true)
+fi
+
 # ─── 7. Grants for the toolbox SA (schema was recreated) ─────────────
 SA_DB_USER="weatherbot-toolbox-sa@${PROJECT_ID}.iam"
 echo "  → grants for ${SA_DB_USER}..."
