@@ -123,7 +123,8 @@ def find_gaps(hours_back: int = 24) -> tuple[list[Gap], list[SensorCoverage]]:
             """
             SELECT a.display_name, a.physical_location,
                    count(sr.*) AS readings,
-                   max(sr.observed_at) AS last_at
+                   max(sr.observed_at) AS last_at,
+                   min(a.first_seen_at) AS first_seen
               FROM sensors a
               LEFT JOIN sensor_readings sr
                      ON sr.sensor_id = a.sensor_id
@@ -135,8 +136,15 @@ def find_gaps(hours_back: int = 24) -> tuple[list[Gap], list[SensorCoverage]]:
             """,
             (since,),
         )
-        expected = max(hours_back * 3600 / NOMINAL_INTERVAL_SECONDS, 1)
-        for name, loc, readings, last_at in cur.fetchall():
+        for name, loc, readings, last_at, first_seen in cur.fetchall():
+            # A sensor that first reported inside the window is only
+            # expected to have readings since then; measured against the
+            # whole window, a sensor installed two hours ago shows 9%
+            # coverage and a warning it has not earned.
+            window_start = max(since, first_seen) if first_seen else since
+            expected = max(
+                (now - window_start).total_seconds() / NOMINAL_INTERVAL_SECONDS, 1
+            )
             minutes_behind = (
                 (now - last_at).total_seconds() / 60.0 if last_at else float("inf")
             )
@@ -145,7 +153,11 @@ def find_gaps(hours_back: int = 24) -> tuple[list[Gap], list[SensorCoverage]]:
                     display_name=name,
                     physical_location=loc,
                     readings=readings or 0,
-                    pct_of_expected=round((readings or 0) / expected * 100, 1),
+                    # Capped: a console that reports a little more often
+                    # than the nominal interval is fully covered, not 121%.
+                    pct_of_expected=round(
+                        min((readings or 0) / expected, 1.0) * 100, 1
+                    ),
                     minutes_behind=round(minutes_behind, 0),
                 )
             )
