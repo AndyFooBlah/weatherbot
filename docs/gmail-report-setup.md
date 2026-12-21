@@ -34,7 +34,7 @@ in the `weatherbot-prod` project. (Gmail API is already enabled.)
 cd ~/dev/weatherbot
 python3 scripts/setup-gmail-oauth.py \
     --client-json '~/Downloads/client_secret_*.json' \
-    --send-test andybrook@gmail.com     # optional sanity email
+    --send-test you@example.com     # optional sanity email
 ```
 
 The script opens your browser for the consent click (the one human
