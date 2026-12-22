@@ -14,7 +14,10 @@
 #      the newest sensor reading lands within the last 24h of the seed run.
 #   3. Synthetic fixtures (db/eval_fixtures.sql): a known sensor gap and
 #      known events at fixed offsets from "now", for estimate and
-#      event-recall eval cases with computable ground truth.
+#      event-recall eval cases with computable ground truth. The fixtures
+#      also FREEZE THE TOOLS' CLOCK (public.tool_now(), migration 010) at
+#      the copy's newest house reading, and stage an offline outdoor sensor
+#      and still air at that instant for the current-conditions cases.
 #   4. Grants for the toolbox SA (re-applied every seed because the
 #      database is recreated).
 #
@@ -143,6 +146,7 @@ PGPASSWORD="${DB_PASSWORD}" "${PSQL[@]}" -t \
   -c "SELECT 'size: ' || pg_size_pretty(pg_database_size(current_database()));" \
   -c "SELECT 'readings: ' || count(*) || ', newest: ' || max(observed_at) FROM public.sensor_readings;" \
   -c "SELECT 'events: ' || count(*) FROM public.events;" \
-  -c "SELECT 'meta: shift=' || shift_days || 'd seeded=' || seeded_at FROM public.eval_meta ORDER BY seeded_at DESC LIMIT 1;"
+  -c "SELECT 'meta: shift=' || shift_days || 'd seeded=' || seeded_at FROM public.eval_meta ORDER BY seeded_at DESC LIMIT 1;" \
+  -c "SELECT 'tool clock frozen at: ' || public.tool_now();"
 
 echo "✓ ${EVAL_DB} seeded."

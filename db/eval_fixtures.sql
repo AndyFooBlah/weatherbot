@@ -16,6 +16,20 @@
 --       both measured and estimated hours.
 --   F3  eval_fixtures manifest table recording what F1 deleted, so
 --       ground-truth SQL never has to re-derive it.
+--   F4  FROZEN CLOCK: public.tool_now() (migration 010) is replaced with
+--       the instant of the copy's newest house reading. A seeded copy stops
+--       receiving readings, so against the real clock every sensor would be
+--       "offline" twenty minutes after seeding. F5 and F6 are defined
+--       relative to this instant, not to now().
+--   F5  OUTDOOR SENSOR OFFLINE: the house's outdoor temperature, humidity,
+--       dew point and feels-like sensors fall silent from the start of the
+--       layer's newest hour, and that hour becomes an estimate in the
+--       layer's copy. Current conditions for those four are then the
+--       layer's estimate with sensor_offline = true; wind and pressure
+--       stay live.
+--   F6  CALM AIR: the newest wind speed and gust readings are set under the
+--       still-air ceilings, with no new peak on the running daily maximum,
+--       so the current wind speed is 0 and "corrected".
 
 BEGIN;
 
@@ -108,5 +122,122 @@ VALUES ('F2_known_events', jsonb_build_object(
           'count', 3,
           'offsets', jsonb_build_array('2d3h', '5d8h', '9d1h')))
 ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+
+-- F4, F5, F6: the frozen clock and the state of the outdoor sensors at it.
+DO $$
+DECLARE
+  has_layer   boolean := to_regclass('best.house_sensors') IS NOT NULL
+                         AND to_regclass('best.hourly') IS NOT NULL;
+  frozen      timestamptz;
+  silent_from timestamptz;
+  silenced    text[];
+  removed     integer := 0;
+  marked      integer := 0;
+  speed_id    text;
+  gust_id     text;
+  peak_id     text;
+  newest      timestamptz;
+BEGIN
+  -- F4. The newest reading of the house's own outdoor sensors; without the
+  -- layer, the newest reading of all.
+  IF has_layer THEN
+    SELECT max(r.observed_at) INTO frozen
+      FROM best.house_sensors hs
+      JOIN latest_sensor_readings r ON r.sensor_id = hs.sensor_id;
+  END IF;
+  IF frozen IS NULL THEN
+    SELECT max(observed_at) INTO frozen FROM latest_sensor_readings;
+  END IF;
+  IF frozen IS NULL THEN
+    RAISE EXCEPTION 'no readings at all: cannot freeze the clock';
+  END IF;
+
+  EXECUTE format(
+    'CREATE OR REPLACE FUNCTION public.tool_now() RETURNS timestamptz '
+    'LANGUAGE sql STABLE PARALLEL SAFE AS %L',
+    format('SELECT %L::timestamptz', frozen));
+
+  INSERT INTO eval_fixtures (fixture_id, detail)
+  VALUES ('F4_frozen_clock', jsonb_build_object('tool_now_utc', frozen))
+  ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+  RAISE NOTICE 'F4: tool_now() frozen at %', frozen;
+
+  IF NOT has_layer THEN
+    RAISE NOTICE 'F5, F6 skipped: the best-estimate layer was not seeded';
+    RETURN;
+  END IF;
+
+  -- F5. Silent from the start of the layer's newest hour of temperature.
+  -- The layer falls back to an hour that began at most three hours ago, so
+  -- a layer that was behind at seed time cannot stage this.
+  SELECT max(hour_start) INTO silent_from
+    FROM best.hourly
+   WHERE metric = 'temperature' AND basis <> 'none' AND hour_start < frozen;
+
+  IF silent_from IS NULL OR silent_from < frozen - interval '3 hours' THEN
+    RAISE NOTICE 'F5 skipped: the layer''s newest hour (%) is more than three hours before %',
+      silent_from, frozen;
+  ELSE
+    SELECT array_agg(sensor_id ORDER BY metric) INTO silenced
+      FROM best.house_sensors
+     WHERE metric IN ('temperature', 'humidity', 'dew_point', 'feels_like');
+
+    DELETE FROM sensor_readings
+     WHERE sensor_id = ANY (silenced)
+       AND observed_at >= silent_from;
+    GET DIAGNOSTICS removed = ROW_COUNT;
+
+    -- As in F1b: the layer never calls an hour "measured" when the raw
+    -- table has no readings for it. Each hour keeps its value.
+    UPDATE best.hourly
+       SET basis = 'estimated', source = 'neighbors', n_readings = 0,
+           n_sources = 5, lo = value - 2, hi = value + 2
+     WHERE metric IN ('temperature', 'humidity', 'dew_point', 'feels_like')
+       AND hour_start >= silent_from
+       AND basis IN ('measured', 'corrected');
+    GET DIAGNOSTICS marked = ROW_COUNT;
+
+    INSERT INTO eval_fixtures (fixture_id, detail)
+    VALUES ('F5_outdoor_sensor_offline', jsonb_build_object(
+              'sensor_ids', to_jsonb(silenced),
+              'silent_from_utc', silent_from,
+              'rows_removed', removed,
+              'layer_hours_marked', marked))
+    ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+    RAISE NOTICE 'F5: % sensors silent from % (% rows removed, % layer hours marked estimated)',
+      coalesce(array_length(silenced, 1), 0), silent_from, removed, marked;
+  END IF;
+
+  -- F6. Still air at the frozen instant. 3.8 mph is what the anemometer
+  -- reads when nothing moves; both values sit under the single-reading
+  -- ceilings the layer measures (a little over 5 mph).
+  SELECT sensor_id INTO speed_id FROM best.house_sensors WHERE metric = 'wind_speed';
+  SELECT sensor_id, peak_sensor_id INTO gust_id, peak_id
+    FROM best.house_sensors WHERE metric = 'wind_gust';
+
+  UPDATE sensor_readings SET value = 3.8
+   WHERE sensor_id = speed_id
+     AND observed_at = (SELECT max(observed_at) FROM sensor_readings WHERE sensor_id = speed_id);
+  UPDATE sensor_readings SET value = 4.5
+   WHERE sensor_id = gust_id
+     AND observed_at = (SELECT max(observed_at) FROM sensor_readings WHERE sensor_id = gust_id);
+
+  -- No new peak between the last two readings of the running daily maximum.
+  IF peak_id IS NOT NULL THEN
+    SELECT max(observed_at) INTO newest FROM sensor_readings WHERE sensor_id = peak_id;
+    UPDATE sensor_readings r
+       SET value = prev.value
+      FROM (SELECT value FROM sensor_readings
+             WHERE sensor_id = peak_id AND observed_at < newest
+             ORDER BY observed_at DESC LIMIT 1) prev
+     WHERE r.sensor_id = peak_id AND r.observed_at = newest;
+  END IF;
+
+  INSERT INTO eval_fixtures (fixture_id, detail)
+  VALUES ('F6_calm_air', jsonb_build_object(
+            'wind_speed_mph', 3.8, 'wind_gust_mph', 4.5))
+  ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+  RAISE NOTICE 'F6: newest wind speed and gust readings set to still air';
+END $$;
 
 COMMIT;
