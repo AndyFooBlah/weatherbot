@@ -113,14 +113,31 @@ tools:
     kind: postgres-sql
     source: weatherbot-pg
     description: |
-      The most recent reading for every active sensor (or a filtered
+      The current reading for every active sensor (or a filtered
       subset). Use for "right now", "current weather", "what's the
       temperature in the garage".
 
       Returns one row per matching sensor with display_name,
-      physical_location, measurement_type, unit, value, and the
-      observed_at timestamp of the most-recent reading. Inactive
-      sensors are excluded.
+      physical_location, measurement_type, unit, value, observed_at,
+      reliable, notes, basis and sensor_offline. Inactive sensors are
+      excluded.
+
+      The house's OUTDOOR WEATHER (temperature, humidity, dew point,
+      feels-like, pressure, wind speed, wind gust, wind direction) comes
+      from the best-estimate record:
+        - basis says what the value rests on. "measured": the sensor's
+          own reading. "corrected": the reading with a known correction
+          applied (pressure at sea level; a wind speed of 0 for still
+          air; feels-like worked out from those). "estimated": the best
+          estimate, used when the sensor cannot be. "none": there is no
+          value; value is null and notes says why when a reason is known.
+        - sensor_offline is true when that sensor has not reported in
+          the last 20 minutes. The value is then the best estimate for
+          the last full hour, and observed_at is the start of that hour.
+        - A wind speed of 0 means calm or light air, under about 5 mph.
+      Every other sensor (rooms, garage, pool, office, air quality, rain
+      counters, ...) returns its own latest reading, with basis
+      "measured" and sensor_offline null.
 
       Filters are AND-combined and all optional:
         - location:         "Garage", "Bedroom", "Outdoor", "Pool" (ILIKE)
@@ -128,7 +145,7 @@ tools:
         - station_id:       MAC address (to scope to one station)
 
       For a quick whole-house summary, call with no parameters and you
-      get the latest of every active sensor across all stations.
+      get the current value of every active sensor across all stations.
     parameters:
       - name: location
         type: string
@@ -146,24 +163,80 @@ tools:
         type: string
         description: Optional MAC address. Omit to query across stations.
         required: false
+    # Sensors named in best.house_sensors take their value from
+    # best.current_at(tool_now()) when the layer has a row for their metric
+    # (it has none for the rain counter; the rain tools own rain). Everything
+    # else is the sensor's latest reading, exactly as before. The layer is
+    # not consulted when no such sensor matches the filters (a room, the
+    # pool). tool_now() is the real clock in production and a frozen instant
+    # in the eval database (migration 010).
+    #
+    # observed_at is never null for a sensor that has ever reported: without
+    # a value it is the time the sensor last reported. sensor_offline is
+    # about the sensor, not the value: a reading the layer withholds or sets
+    # aside comes from a sensor that is still reporting, and is not
+    # "offline". "Reported" means a real reading; gap-fill estimates
+    # (is_estimated) do not count, as in the layer.
     statement: |
-      SELECT s.display_name,
-             s.physical_location,
-             s.measurement_type,
-             s.unit,
-             r.value,
-             r.observed_at,
-             s.sensor_id,
-             s.station_id,
-             s.reliable,
-             s.notes
-        FROM sensors s
-        JOIN latest_sensor_readings r ON r.sensor_id = s.sensor_id
-       WHERE s.is_active
-         AND s.physical_location ILIKE COALESCE($1, '%')
-         AND ($2::text IS NULL OR s.measurement_type = $2)
-         AND ($3::text IS NULL OR s.station_id        = $3)
-       ORDER BY s.physical_location, s.measurement_type, s.display_name
+      WITH clock AS MATERIALIZED (
+        SELECT public.tool_now() AS now_ts
+      ), wanted AS MATERIALIZED (
+        SELECT s.sensor_id, s.station_id, s.display_name,
+               s.physical_location, s.measurement_type, s.unit,
+               s.reliable, s.notes, hs.metric
+          FROM sensors s
+          LEFT JOIN best.house_sensors hs ON hs.sensor_id = s.sensor_id
+         WHERE s.is_active
+           AND s.physical_location ILIKE COALESCE($1, '%')
+           AND ($2::text IS NULL OR s.measurement_type = $2)
+           AND ($3::text IS NULL OR s.station_id        = $3)
+      ), layer AS MATERIALIZED (
+        SELECT c.metric, c.value, c.observed_at, c.basis, c.source, k.now_ts
+          FROM clock k
+         CROSS JOIN LATERAL best.current_at(k.now_ts) c
+         WHERE EXISTS (SELECT 1 FROM wanted WHERE metric IS NOT NULL)
+      )
+      SELECT w.display_name,
+             w.physical_location,
+             w.measurement_type,
+             w.unit,
+             CASE WHEN l.metric IS NULL THEN r.value
+                  ELSE round(l.value::numeric, 2)::float8 END AS value,
+             CASE WHEN l.metric IS NULL THEN r.observed_at
+                  ELSE COALESCE(l.observed_at, own.observed_at) END AS observed_at,
+             w.sensor_id,
+             w.station_id,
+             w.reliable,
+             CASE WHEN l.basis = 'none'
+                  THEN NULLIF(concat_ws(' ', w.notes,
+                         (SELECT k.reason
+                            FROM best.corrections k
+                           WHERE k.metric = l.metric
+                             AND k.kind = 'withhold' AND k.applied
+                             AND k.from_ts <= l.now_ts
+                             AND (k.to_ts IS NULL OR k.to_ts > l.now_ts)
+                           ORDER BY k.from_ts DESC
+                           LIMIT 1)), '')
+                  ELSE w.notes END AS notes,
+             COALESCE(l.basis, 'measured') AS basis,
+             CASE WHEN l.metric IS NOT NULL
+                  THEN l.source <> 'house'
+                       AND (own.observed_at IS NULL
+                            OR own.observed_at < l.now_ts - interval '20 minutes')
+             END AS sensor_offline
+        FROM wanted w
+        LEFT JOIN latest_sensor_readings r ON r.sensor_id = w.sensor_id
+        LEFT JOIN layer l ON l.metric = w.metric
+        LEFT JOIN LATERAL (
+          SELECT x.observed_at
+            FROM sensor_readings x
+           WHERE l.metric IS NOT NULL
+             AND x.sensor_id = w.sensor_id
+             AND NOT x.is_estimated
+           ORDER BY x.observed_at DESC
+           LIMIT 1) own ON true
+       WHERE r.sensor_id IS NOT NULL OR l.metric IS NOT NULL
+       ORDER BY w.physical_location, w.measurement_type, w.display_name
 
   observations_in_range:
     kind: postgres-sql
