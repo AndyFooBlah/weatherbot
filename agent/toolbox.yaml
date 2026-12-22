@@ -499,9 +499,12 @@ tools:
       "how much rain" question: today, yesterday, since Monday, last week,
       during a storm. Also answers "when did it last rain" within a window.
 
-      Computed from the rain gauge's cumulative counter as the sum of its
-      positive increments inside the window, so it is right across
-      midnight, across any number of days, and across counter resets. Do
+      The figure comes from the best-estimate record. Where the house's
+      rain gauge covered the window it is the gauge's own measurement: the
+      sum of the positive increments of its cumulative counter, right
+      across midnight, across any number of days, and across counter
+      resets. For time the gauge did not cover (before it was installed,
+      or while it was silent) it is an estimate from nearby stations. Do
       not derive rainfall from the other rain sensors (hourly / daily /
       weekly / monthly / yearly / event counters) or by subtracting or
       adding values yourself.
@@ -515,22 +518,48 @@ tools:
       Returns one row:
         - rain_inches             rainfall in the window, exclusions
                                   already left out. This is the answer;
-                                  never add excluded_inches back.
+                                  never add excluded_inches back. NULL
+                                  means there is NO rain figure for the
+                                  window at all, which is not the same as
+                                  no rain: say there is no rain data for
+                                  that period.
+        - measured_inches         the part of rain_inches the gauge itself
+                                  measured
+        - estimated_inches        the part that is an estimate from nearby
+                                  stations. The two add up to rain_inches.
+        - basis                   "measured": all of it is the gauge's.
+                                  "estimated": some or all of the window
+                                  is an estimate. "none": no figure.
+        - hours_estimated         hours of the window that are estimates
+        - hours_missing           hours of the window with no value at all
+                                  (never counted as zero rain)
+        - gauge_offline           true when the gauge has stopped
+                                  reporting (nothing for 20 minutes) and
+                                  the window reaches past its last
+                                  reading: the latest part of the figure
+                                  is then an estimate or missing. False
+                                  otherwise.
         - excluded_inches         water in the window that was NOT rain
                                   and is not in rain_inches (0 if none)
         - excluded_reasons        what that water was, or null
         - reading_count           gauge readings in the window. ZERO means
-                                  the gauge has NO DATA there, which is
-                                  not the same as no rain: say there is no
-                                  rain data for that period.
-        - first_reading_at, last_reading_at   (UTC) the span actually covered
-        - last_rain_at            (UTC) last rain increment in the window
-                                  (excluded water does not count), or null
+                                  the gauge measured nothing there; the
+                                  figure, if any, is then all estimate.
+        - first_reading_at, last_reading_at   (UTC) the span the gauge
+                                  covered inside the window
+        - last_rain_at            (UTC) the last rain in the window: the
+                                  gauge's last increment (excluded water
+                                  does not count), or the end of the last
+                                  estimated wet hour; null if none
+        - last_rain_basis         "measured" or "estimated", for last_rain_at
         - gauge_first_reading_at  (UTC) when this gauge started reporting;
-                                  nothing earlier exists
+                                  it measured nothing earlier
         - gauge_notes             calibration and data-quality caveats for
-                                  the gauge. Surface them when they bear on
-                                  the answer.
+                                  the gauge. They bear on the answer when
+                                  the gauge measured part of it.
+        - private_only            for programs: true when the figure
+                                  includes a wet estimate, which must not
+                                  be published. Not for conversation.
     parameters:
       - name: from_ts
         type: string
@@ -538,6 +567,29 @@ tools:
       - name: to_ts
         type: string
         description: Exclusive upper bound (ISO 8601 UTC). May be in the future ("today so far").
+    # The amounts, the exclusions and the last rain come from
+    # best.rain_window, which equals the old statement to the hundredth
+    # wherever the gauge covers the window (same counter, same increment
+    # rule, same exclusion rule) and adds the layer's estimate elsewhere.
+    # The window is cut at tool_now() (migration 010): the real clock in
+    # production, the frozen instant in the eval database.
+    #
+    # Kept from the old statement because the layer does not return them:
+    # the span of gauge readings inside the window, the gauge's first
+    # reading ever, and the gauge's notes.
+    #
+    # basis here is narrower than the layer's: the layer calls a window
+    # "estimated" when any hour is estimated OR unknown; this tool says
+    # "estimated" only when some hour is an estimate, and reports unknown
+    # time separately as hours_missing.
+    #
+    # When every hour of the window is unknown to the layer but the gauge
+    # has readings in it (a short window just after the gauge stopped),
+    # the layer gives no total. The gauge's own sum is still a figure, as
+    # it was before this tool read the layer, so it is returned.
+    #
+    # estimated_inches is rain_inches minus measured_inches, both already
+    # rounded, so that the three figures always agree when spoken.
     statement: |
       WITH gauge AS (
         SELECT s.sensor_id, s.notes
@@ -545,55 +597,81 @@ tools:
          WHERE s.awn_field_name = 'totalrainin'
            AND s.is_active
            AND s.reliable
-      ), readings AS (
-        -- Start 30 minutes early so the first in-window reading has a
-        -- predecessor to difference against; only in-window rows count.
-        SELECT r.observed_at,
-               r.value - lag(r.value) OVER (
-                 PARTITION BY r.sensor_id ORDER BY r.observed_at) AS delta
-          FROM sensor_readings r
-          JOIN gauge g ON g.sensor_id = r.sensor_id
-         WHERE r.observed_at >= $1::timestamptz - interval '30 minutes'
-           AND r.observed_at <  $2::timestamptz
-           AND r.is_estimated = false
-      ), increments AS (
-        -- An increment belongs to the reading that first shows it. It is
-        -- not rain when that reading falls in an exclusion window
-        -- (from_ts exclusive, to_ts inclusive; see migration 009).
-        SELECT rd.observed_at, rd.delta,
-               (SELECT x.reason
-                  FROM rain_exclusions x
-                 WHERE rd.observed_at >  x.from_ts
-                   AND rd.observed_at <= x.to_ts
-                 ORDER BY x.from_ts
-                 LIMIT 1) AS excluded_reason
-          FROM readings rd
+      ), win AS MATERIALIZED (
+        SELECT $1::timestamptz AS from_ts,
+               LEAST($2::timestamptz, public.tool_now()) AS to_ts,
+               public.tool_now() AS now_ts
+      ), layer AS MATERIALIZED (
+        SELECT b.*
+          FROM win w
+         CROSS JOIN LATERAL best.rain_window(w.from_ts, w.to_ts) b
+      ), est AS (
+        -- Hours of the window that the layer estimates, counted by the
+        -- part of each hour that lies inside the window.
+        SELECT COALESCE(sum(extract(epoch FROM
+                 LEAST(h.hour_start + interval '1 hour', w.to_ts)
+                 - GREATEST(h.hour_start, w.from_ts)) / 3600.0), 0) AS hours_estimated
+          FROM win w
+          JOIN best.hourly h
+            ON h.metric = 'rain'
+           AND h.basis = 'estimated'
+           AND h.hour_start >  w.from_ts - interval '1 hour'
+           AND h.hour_start <  w.to_ts
+      ), figures AS (
+        SELECT CASE WHEN l.rain_in IS NOT NULL
+                    THEN round(l.rain_in::numeric, 2)
+                    WHEN l.gauge_readings > 0
+                    THEN round(l.measured_in::numeric, 2)
+               END                                   AS rain_inches,
+               round(l.measured_in::numeric, 2)      AS measured_inches
+          FROM layer l
       )
-      SELECT round(COALESCE(sum(delta) FILTER (
-                     WHERE delta > 0 AND excluded_reason IS NULL
-                       AND observed_at >= $1::timestamptz), 0)::numeric, 2)
-                                                                  AS rain_inches,
-             round(COALESCE(sum(delta) FILTER (
-                     WHERE delta > 0 AND excluded_reason IS NOT NULL
-                       AND observed_at >= $1::timestamptz), 0)::numeric, 2)
-                                                                  AS excluded_inches,
-             string_agg(DISTINCT excluded_reason, '; ') FILTER (
-                     WHERE delta > 0 AND excluded_reason IS NOT NULL
-                       AND observed_at >= $1::timestamptz)        AS excluded_reasons,
-             count(*) FILTER (WHERE observed_at >= $1::timestamptz) AS reading_count,
-             min(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
-                                                                  AS first_reading_at,
-             max(observed_at) FILTER (WHERE observed_at >= $1::timestamptz)
-                                                                  AS last_reading_at,
-             max(observed_at) FILTER (
-               WHERE delta > 0 AND excluded_reason IS NULL
-                 AND observed_at >= $1::timestamptz)              AS last_rain_at,
+      SELECT f.rain_inches,
+             f.measured_inches,
+             GREATEST(COALESCE(f.rain_inches, f.measured_inches)
+                      - f.measured_inches, 0)                     AS estimated_inches,
+             CASE WHEN f.rain_inches IS NULL   THEN 'none'
+                  WHEN e.hours_estimated > 0   THEN 'estimated'
+                  ELSE 'measured' END                             AS basis,
+             round(e.hours_estimated::numeric, 1)                 AS hours_estimated,
+             round(COALESCE(l.hours_unknown, 0)::numeric, 1)      AS hours_missing,
+             -- Silent now, and the window reaches into the silence.
+             COALESCE((SELECT ls.last_at < w.now_ts - interval '20 minutes'
+                              AND $2::timestamptz > ls.last_at
+                         FROM (SELECT (SELECT r.observed_at
+                                         FROM sensor_readings r
+                                        WHERE r.sensor_id = g.sensor_id
+                                          AND r.is_estimated = false
+                                        ORDER BY r.observed_at DESC
+                                        LIMIT 1) AS last_at
+                                 FROM gauge g
+                                LIMIT 1) ls), false)              AS gauge_offline,
+             round(COALESCE(l.excluded_in, 0)::numeric, 2)        AS excluded_inches,
+             l.excluded_reasons,
+             l.gauge_readings                                     AS reading_count,
+             (SELECT min(r.observed_at)
+                FROM sensor_readings r
+                JOIN gauge g ON g.sensor_id = r.sensor_id
+               WHERE r.observed_at >= w.from_ts
+                 AND r.observed_at <  w.to_ts
+                 AND r.is_estimated = false)                      AS first_reading_at,
+             (SELECT max(r.observed_at)
+                FROM sensor_readings r
+                JOIN gauge g ON g.sensor_id = r.sensor_id
+               WHERE r.observed_at >= w.from_ts
+                 AND r.observed_at <  w.to_ts
+                 AND r.is_estimated = false)                      AS last_reading_at,
+             l.last_rain_at,
+             l.last_rain_basis,
              (SELECT min(r2.observed_at)
                 FROM sensor_readings r2
                 JOIN gauge g2 ON g2.sensor_id = r2.sensor_id)     AS gauge_first_reading_at,
-             (SELECT notes FROM gauge LIMIT 1)                    AS gauge_notes
-        FROM increments
-
+             (SELECT notes FROM gauge LIMIT 1)                    AS gauge_notes,
+             l.private_only
+        FROM layer l
+        CROSS JOIN win w
+        CROSS JOIN est e
+        CROSS JOIN figures f
   list_rain_exclusions:
     kind: postgres-sql
     source: weatherbot-pg
