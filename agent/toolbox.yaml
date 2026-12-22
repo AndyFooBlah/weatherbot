@@ -268,8 +268,11 @@ tools:
         - measurement_type   ("temperature", "wind_gust", "humidity", ...)
         - station_id
 
-      Every row says WHEN its low and its high happened: min_at_utc and
-      max_at_utc. They are UTC timestamps, not local time.
+      WHEN a low or a high happened: pass include_times=true, and every
+      row carries min_at_utc and max_at_utc. They are UTC timestamps, not
+      local time. Ask for them ONLY when the user asked when ("what time",
+      "when was it coldest", "which day was hottest"); otherwise both
+      columns are null.
 
       The house's OUTDOOR WEATHER (temperature, dew point, humidity,
       pressure, wind speed, wind gust, feels-like) is answered from the
@@ -310,6 +313,12 @@ tools:
         type: string
         description: Optional MAC address.
         required: false
+      - name: include_times
+        type: boolean
+        description: |
+          Default false. Set true ONLY when the user asked WHEN a low or a
+          high happened; the rows then carry min_at_utc / max_at_utc (UTC).
+        required: false
     statement: |
       WITH wanted AS MATERIALIZED (
         -- The house sensors the best-estimate layer speaks for that pass
@@ -338,9 +347,9 @@ tools:
              w.measurement_type,
              w.unit,
              round(h.min_value::numeric, 3)        AS min_value,
-             h.min_at                              AS min_at_utc,
+             CASE WHEN COALESCE($6::boolean, false) THEN h.min_at END AS min_at_utc,
              round(h.max_value::numeric, 3)        AS max_value,
-             h.max_at                              AS max_at_utc,
+             CASE WHEN COALESCE($6::boolean, false) THEN h.max_at END AS max_at_utc,
              round(h.mean_value::numeric, 3)       AS avg_value,
              round(h.mean_lo::numeric, 3)          AS avg_lo,
              round(h.mean_hi::numeric, 3)          AS avg_hi,
@@ -371,9 +380,13 @@ tools:
              -- arrays compare element by element, so the smallest
              -- [value, time] pair is the first reading at the lowest value,
              -- and the largest [value, -time] pair the first at the highest.
-             to_timestamp((min(ARRAY[r.value, extract(epoch FROM r.observed_at)::float8]))[2]),
+             -- The CASE sits inside the aggregate so that a call that did
+             -- not ask for times builds no arrays at all.
+             to_timestamp((min(CASE WHEN COALESCE($6::boolean, false)
+               THEN ARRAY[r.value, extract(epoch FROM r.observed_at)::float8] END))[2]),
              round(max(r.value)::numeric, 3),
-             to_timestamp(-(max(ARRAY[r.value, -extract(epoch FROM r.observed_at)::float8]))[2]),
+             to_timestamp(-(max(CASE WHEN COALESCE($6::boolean, false)
+               THEN ARRAY[r.value, -extract(epoch FROM r.observed_at)::float8] END))[2]),
              round(avg(r.value)::numeric, 3),
              NULL::numeric,
              NULL::numeric,
