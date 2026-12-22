@@ -295,6 +295,10 @@ tools:
       Every other sensor (rooms, pool, office, air quality, sunlight, UV,
       the rain counters) gives its own readings: basis "measured", and
       nothing when it has none in the window.
+
+      A sensor that is not active (a retired one, or a second console's
+      duplicate reception of a sensor) comes only when asked for by
+      sensor_id or by its location.
     parameters:
       - name: from_ts
         type: string
@@ -387,6 +391,11 @@ tools:
            AND ($5::text IS NULL OR s.measurement_type = $5)
            AND (COALESCE($7, false) OR r.is_estimated = false)
            AND s.sensor_id NOT IN (SELECT sensor_id FROM layer_sensor)
+           -- A sensor that is not active (retired, or a duplicate reception
+           -- of another sensor) is not offered: it comes when asked for by
+           -- sensor_id or by its location. Otherwise a call by kind alone
+           -- would mix a duplicate into the series it duplicates.
+           AND (s.is_active OR $3::text IS NOT NULL OR $4::text IS NOT NULL)
            -- Asked for by kind, the house gives ONE series of that kind: the
            -- layer's. Its other sensors of the same kind in the same place (the
            -- console's running daily gust maximum, which the layer's gust
