@@ -262,7 +262,8 @@ tools:
                              highest_basis. They equal summarize_period's
                              low and high for the same window.
         - hours_estimated    hours of the window that are estimates
-        - note               why there is nothing, when there is nothing
+        - note               the reason, where the record withholds this
+                             sensor's readings
       Take a range ("it stayed between X and Y") from lowest and highest,
       never by scanning the points.
 
