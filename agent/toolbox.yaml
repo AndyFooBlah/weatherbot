@@ -272,13 +272,14 @@ tools:
 
       A LONG WINDOW FOR A CHART: pass max_points. When the window holds
       more readings than that, the points are BUCKETS instead: each stands
-      for bucket_hours hours starting at observed_at (series.bucket_hours
-      says how long; a day-long bucket is a local day). In a bucket, value
-      is the average over it (for a gust, its strongest), and bucket_low /
-      bucket_high are the lowest and highest within it, so no peak is lost:
-      the strongest gust of a month is the bucket_high of its bucket. The
-      whole window is always covered. A window short enough for its
-      readings to fit comes as readings, exactly as without max_points.
+      for series.bucket_hours hours starting at observed_at (a day-long
+      bucket is a local day). On a bucket, value is the average over it
+      (for a gust, its strongest), and "bucket" holds hours, low and high:
+      the lowest and highest within it, so no peak is lost. The strongest
+      gust of a month is the bucket.high of its bucket. The whole window
+      is always covered. A window short enough for its readings to fit
+      comes as readings, exactly as without max_points, and "bucket" is
+      null on a reading.
       Never answer "what was it at 3 PM" from a bucket: ask for that hour.
 
       The house's OUTDOOR WEATHER (temperature, dew point, humidity,
@@ -442,6 +443,25 @@ tools:
         SELECT (SELECT count(*) FROM other)
                * (extract(epoch FROM win.to_ts - win.from_ts) / 86400.0) <= 1100 AS ok
           FROM win
+      ), layer_pts AS MATERIALIZED (
+        -- The layer's points for the house's outdoor weather, read ONCE for
+        -- both forms of the answer. Without buckets: the whole window, as
+        -- five-minute readings with one point per estimated hour. With
+        -- buckets: only the part of an hour at either end of the window
+        -- (and whatever the layer has not reached yet); the whole hours
+        -- between come from its hourly rows (b_src).
+        SELECT w.sensor_id, w.metric, p.observed_at, p.value, p.basis,
+               p.min_in_hour, p.max_in_hour, p.private_only
+          FROM win
+         CROSS JOIN wanted w
+         CROSS JOIN LATERAL (
+           SELECT win.from_ts AS f, win.to_ts AS t WHERE win.bucket_hours IS NULL
+           UNION ALL
+           SELECT win.from_ts, win.hours_from WHERE win.bucket_hours IS NOT NULL
+           UNION ALL
+           SELECT win.hours_to, win.to_ts     WHERE win.bucket_hours IS NOT NULL) e
+         CROSS JOIN LATERAL best.series(w.metric, e.f, e.t) p
+         WHERE e.t > e.f
       ), b_src AS MATERIALIZED (
         -- BUCKET MODE ONLY: what the buckets are made from.
         -- The house's outdoor weather, whole hours: the layer's hourly rows,
@@ -466,16 +486,14 @@ tools:
         -- layer has not reached yet: the layer's points for just those
         -- stretches. A reading counts for five minutes of the bucket's
         -- average, an hourly row for an hour.
-        SELECT w.sensor_id, w.metric, p.observed_at, p.value,
+        SELECT p.sensor_id, p.metric, p.observed_at, p.value,
                COALESCE(p.min_in_hour, p.value), COALESCE(p.max_in_hour, p.value),
                p.basis, p.private_only,
                CASE WHEN p.basis = 'estimated' THEN 1.0 ELSE 1.0 / 12 END,
                (p.basis = 'estimated')
           FROM win
-         CROSS JOIN wanted w
-         CROSS JOIN LATERAL (VALUES (win.from_ts, win.hours_from), (win.hours_to, win.to_ts)) AS e(f, t)
-         CROSS JOIN LATERAL best.series(w.metric, e.f, e.t) p
-         WHERE win.bucket_hours IS NOT NULL AND e.t > e.f AND p.value IS NOT NULL
+         CROSS JOIN layer_pts p
+         WHERE win.bucket_hours IS NOT NULL AND p.value IS NOT NULL
         UNION ALL
         -- Every other sensor: its own readings (see other_ok).
         SELECT o.sensor_id, NULL::text, r.observed_at, r.value, r.value, r.value,
@@ -539,12 +557,8 @@ tools:
                p.value, p.basis, p.min_in_hour, p.max_in_hour, p.private_only
                , NULL::integer AS bucket_hours, 0::bigint AS est_hours
           FROM win
-         CROSS JOIN wanted w
-         -- In bucket mode the window handed to the layer is empty: its
-         -- five-minute points are not read at all.
-         CROSS JOIN LATERAL best.series(
-                 w.metric, win.from_ts,
-                 CASE WHEN win.bucket_hours IS NULL THEN win.to_ts ELSE win.from_ts END) p
+         CROSS JOIN layer_pts p
+          JOIN wanted w ON w.sensor_id = p.sensor_id
          WHERE win.bucket_hours IS NULL
         UNION ALL
         -- Every other sensor: its own readings.
@@ -579,8 +593,8 @@ tools:
                     AND k.measurement_type  = s.measurement_type))
         UNION ALL
         -- Bucket mode: one point per bucket. Its lowest and highest ride in
-        -- the two columns an estimated hour uses, and are given out under
-        -- their own names (bucket_low, bucket_high) below.
+        -- the two columns an estimated hour uses, and are given out in the
+        -- "bucket" column below.
         SELECT b.observed_at, n.sensor_id, n.display_name, n.physical_location,
                n.measurement_type, n.unit, b.metric,
                b.value, b.basis, b.low, b.high, b.private_only,
@@ -671,7 +685,7 @@ tools:
       )
       SELECT observed_at, sensor_id, display_name, physical_location,
              measurement_type, unit, value, is_estimated, basis,
-             min_in_hour, max_in_hour, bucket_hours, bucket_low, bucket_high, series
+             min_in_hour, max_in_hour, bucket, series
         FROM (
           -- One summary row per sensor, ahead of its points.
           SELECT NULL::timestamptz AS observed_at, n.sensor_id, n.display_name,
@@ -680,9 +694,7 @@ tools:
                  COALESCE(s.basis, 'none') AS basis,
                  NULL::double precision AS min_in_hour,
                  NULL::double precision AS max_in_hour,
-                 NULL::integer          AS bucket_hours,
-                 NULL::double precision AS bucket_low,
-                 NULL::double precision AS bucket_high,
+                 NULL::json             AS bucket,
                  json_build_object(
                    'points',            COALESCE(s.points, 0),
                    -- How many hours each point stands for; null when the
@@ -735,13 +747,16 @@ tools:
                       ELSE round(r.value::numeric, 3)::double precision END,
                  (r.basis = 'estimated'),
                  r.basis,
-                 -- An estimated hour's own lowest and highest; a bucket's go
-                 -- out under their own names.
+                 -- An estimated hour's own lowest and highest. A bucket's go
+                 -- out in "bucket": ONE column, null on a reading, so a call
+                 -- that asks for no buckets pays a few bytes a row for it.
                  CASE WHEN r.bucket_hours IS NULL THEN round(r.min_in_hour::numeric, 3)::double precision END,
                  CASE WHEN r.bucket_hours IS NULL THEN round(r.max_in_hour::numeric, 3)::double precision END,
-                 r.bucket_hours,
-                 CASE WHEN r.bucket_hours IS NOT NULL THEN round(r.min_in_hour::numeric, 3)::double precision END,
-                 CASE WHEN r.bucket_hours IS NOT NULL THEN round(r.max_in_hour::numeric, 3)::double precision END,
+                 CASE WHEN r.bucket_hours IS NOT NULL
+                      THEN json_strip_nulls(json_build_object(
+                             'hours', r.bucket_hours,
+                             'low',   round(r.min_in_hour::numeric, 3)::double precision,
+                             'high',  round(r.max_in_hour::numeric, 3)::double precision)) END,
                  NULL::json
             FROM ranked r, win w
            WHERE r.rn <= w.row_cap
