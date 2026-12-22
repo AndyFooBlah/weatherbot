@@ -242,31 +242,70 @@ tools:
     kind: postgres-sql
     source: weatherbot-pg
     description: |
-      Time series of readings for a single sensor (or sensor selection)
-      between two UTC timestamps. Returns one row per ~5-minute
-      observation per matching sensor. Use for time-series inspection
-      or charting.
+      Time series for one sensor (or a selection) between two UTC
+      timestamps: the points one after another. Use for "what was it at
+      3 PM", for a chart, or to look at how something moved.
 
-      You SHOULD specify ONE of (otherwise you get every sensor — fine for
-      a few-hour scan, but a 24-hour unfiltered call is ~10,000 rows and
-      will be truncated):
-        - sensor_id   exact key from list_sensors (sharp + recommended)
-        - location + measurement_type (e.g. "Pool" + "temperature")
+      Narrow the call to ONE series with:
+        - location + measurement_type (e.g. "Pool" + "temperature"), or
+        - sensor_id   exact key from list_sensors.
+      A chart MUST be one series. With no filter every sensor comes back.
 
-      For a chart, you MUST narrow to a single sensor — pass
-      location + measurement_type or sensor_id, otherwise multiple
-      sensor series get mixed together and the chart is meaningless.
+      THE FIRST ROW of each sensor is its SUMMARY, not a point:
+      observed_at and value are null, and "series" holds
+        - points             how many points the window has
+        - truncated          true when the points below are CUT SHORT (see
+                             row_limit). They then cover only the LAST
+                             hours_returned hours of the window.
+        - lowest / highest   of the WHOLE window, with lowest_at_utc /
+                             highest_at_utc (UTC) and lowest_basis /
+                             highest_basis. They equal summarize_period's
+                             low and high for the same window.
+        - hours_estimated    hours of the window that are estimates
+        - note               the reason, where the record withholds this
+                             sensor's readings
+      Take a range ("it stayed between X and Y") from lowest and highest,
+      never by scanning the points.
 
-      Output is hard-capped at 5,000 rows (most recent first within the
-      window). Keep windows reasonable: a single sensor for a week is
-      ~2000 rows; whole-house can be much larger.
+      The rows after it are the points, oldest first. Each has basis:
+      "measured", "corrected" or "estimated".
+
+      The house's OUTDOOR WEATHER (temperature, dew point, humidity,
+      pressure, wind speed, wind gust, wind direction, feels-like) comes
+      from the best-estimate record:
+        - Where the house's sensors were sound: a point for each reading,
+          about every five minutes, corrected for known faults.
+        - Where they were silent or set aside: ONE POINT PER HOUR, basis
+          "estimated", from nearby stations. That point stands for the
+          WHOLE hour that starts at observed_at: value is the hour's
+          estimate, and min_in_hour / max_in_hour are the lowest and
+          highest within it (a gust has max_in_hour only). For a moment
+          inside that hour, value is the answer. The hour's range is not a
+          swing between two readings.
+        - Where there is nothing at all: no point. A sensor with no point
+          in the window still has its summary row, with basis "none" and,
+          when the record withholds its readings, the reason in
+          series.note (a wind vane that does not follow the wind). Give
+          that reason. Never offer an empty chart without it.
+      Asked for by measurement_type, the house gives one series of each
+      kind: pressure is sea-level pressure, and the gust already counts
+      the peaks the console records between reports. Station pressure
+      and the console's running daily gust maximum come by sensor_id.
+
+      Every other sensor (rooms, pool, office, air quality, sunlight, UV,
+      the rain counters) gives its own readings: basis "measured", and
+      nothing when it has none in the window.
+
+      A sensor that is not active (a retired one, or a second console's
+      duplicate reception of a sensor) comes only when asked for by
+      sensor_id or by its location.
     parameters:
       - name: from_ts
         type: string
         description: Inclusive lower bound (ISO 8601 UTC, e.g. 2025-06-01T00:00:00Z).
       - name: to_ts
         type: string
-        description: Exclusive upper bound (ISO 8601 UTC).
+        description: Exclusive upper bound (ISO 8601 UTC). A bound in the future is cut at the present.
       - name: sensor_id
         type: string
         description: |
@@ -277,54 +316,199 @@ tools:
         type: string
         description: |
           Optional case-insensitive LIKE pattern on physical_location.
-          Combine with measurement_type to scope a query without knowing
-          sensor_ids.
+          Combine with measurement_type to get one series without knowing
+          a sensor_id.
         required: false
       - name: measurement_type
         type: string
         description: |
           Optional exact measurement_type filter (temperature, humidity,
-          rain_rate, etc.).
+          wind_gust, pressure, ...).
         required: false
       - name: row_limit
         type: integer
         description: |
-          Hard cap on returned rows. Server clamps to [1, 5000]; default
-          5000. Increase only when you actually need everything and have
-          already narrowed by sensor_id or location+measurement_type.
+          Cap on the points returned, over all sensors together. Server
+          clamps to [1, 5000]; default 5000. Past the cap the MOST RECENT
+          points are kept and each summary row says so (series.truncated).
+          A cut series is never the whole window: say what it covers, or
+          ask again for a shorter window.
         required: false
       - name: include_estimates
         type: boolean
         description: |
-          Default false → only real measurements. Set true to also include
-          gap-fill ESTIMATED readings (synthesized during sensor outages).
-          Each returned row carries an is_estimated flag either way; if you
-          surface estimated points, say they're estimates.
+          Leave unset. It has no effect on the house's outdoor weather,
+          whose estimated hours are always part of the series. For the
+          other sensors, true adds the older gap-fill readings that were
+          synthesized during an outage (is_estimated true on those rows).
         required: false
     statement: |
+      WITH win AS (
+        -- The window, cut at the present, and the cap on points.
+        SELECT $1::timestamptz AS from_ts,
+               LEAST($2::timestamptz, public.tool_now()) AS to_ts,
+               LEAST(GREATEST(COALESCE($6, 5000), 1), 5000) AS row_cap
+      ), layer_sensor AS MATERIALIZED (
+        -- The house sensors whose weather the best-estimate layer gives as a
+        -- series. The list is the layer's own (best.series): rain has
+        -- rain_total, and sunlight and UV are not a series there yet.
+        SELECT hs.metric, s.sensor_id, s.display_name, s.physical_location,
+               s.measurement_type, s.unit
+          FROM best.house_sensors hs
+          JOIN sensors s ON s.sensor_id = hs.sensor_id
+         WHERE hs.metric IN ('temperature', 'dew_point', 'humidity', 'pressure',
+                             'wind_speed', 'wind_gust', 'wind_direction', 'feels_like')
+      ), wanted AS MATERIALIZED (
+        SELECT l.*
+          FROM layer_sensor l
+         WHERE ($3::text IS NULL OR l.sensor_id = $3)
+           AND l.physical_location ILIKE COALESCE($4, '%')
+           AND ($5::text IS NULL OR l.measurement_type = $5)
+      ), pts AS (
+        -- The layer's points. Its rules (corrections, set-aside readings,
+        -- estimates) live in schema `best`; this tool only labels the rows with
+        -- the sensor catalog. An estimated hour is one point, and it never comes
+        -- from the gap-filled rows of the raw table.
+        SELECT p.observed_at, w.sensor_id, w.display_name, w.physical_location,
+               w.measurement_type, w.unit, w.metric,
+               p.value, p.basis, p.min_in_hour, p.max_in_hour, p.private_only
+          FROM win
+         CROSS JOIN wanted w
+         CROSS JOIN LATERAL best.series(w.metric, win.from_ts, win.to_ts) p
+        UNION ALL
+        -- Every other sensor: its own readings.
+        SELECT r.observed_at, s.sensor_id, s.display_name, s.physical_location,
+               s.measurement_type, s.unit, NULL::text,
+               r.value,
+               CASE WHEN r.is_estimated THEN 'estimated' ELSE 'measured' END,
+               NULL::double precision, NULL::double precision, false
+          FROM win
+          JOIN sensor_readings r ON r.observed_at >= win.from_ts
+                                AND r.observed_at <  win.to_ts
+          JOIN sensors s ON s.sensor_id = r.sensor_id
+         WHERE ($3::text IS NULL OR s.sensor_id = $3)
+           AND s.physical_location ILIKE COALESCE($4, '%')
+           AND ($5::text IS NULL OR s.measurement_type = $5)
+           AND (COALESCE($7, false) OR r.is_estimated = false)
+           AND s.sensor_id NOT IN (SELECT sensor_id FROM layer_sensor)
+           -- A sensor that is not active (retired, or a duplicate reception
+           -- of another sensor) is not offered: it comes when asked for by
+           -- sensor_id or by its location. Otherwise a call by kind alone
+           -- would mix a duplicate into the series it duplicates.
+           AND (s.is_active OR $3::text IS NOT NULL OR $4::text IS NOT NULL)
+           -- Asked for by kind, the house gives ONE series of that kind: the
+           -- layer's. Its other sensors of the same kind in the same place (the
+           -- console's running daily gust maximum, which the layer's gust
+           -- already counts, and station pressure) are reached by sensor_id.
+           AND ($5::text IS NULL OR $3::text IS NOT NULL OR NOT EXISTS (
+                 SELECT 1 FROM layer_sensor k
+                  WHERE k.physical_location = s.physical_location
+                    AND k.measurement_type  = s.measurement_type))
+      ), ranked AS (
+        -- The cap keeps the most recent points of the whole result.
+        SELECT p.*, row_number() OVER (ORDER BY p.observed_at DESC, p.sensor_id) AS rn
+          FROM pts p
+      ), per_sensor AS (
+        SELECT r.sensor_id,
+               count(*)                                         AS points,
+               count(*) FILTER (WHERE r.rn <= w.row_cap)        AS points_returned,
+               min(r.observed_at) FILTER (WHERE r.rn <= w.row_cap) AS returned_from,
+               count(*) FILTER (WHERE r.basis = 'estimated' AND r.metric IS NOT NULL) AS hours_estimated,
+               CASE WHEN bool_or(r.basis = 'estimated') THEN 'estimated'
+                    WHEN bool_or(r.basis = 'corrected') THEN 'corrected'
+                    ELSE 'measured' END                         AS basis,
+               bool_or(r.private_only)                          AS private_only
+          FROM ranked r
+         CROSS JOIN win w
+         GROUP BY r.sensor_id
+      ), lowest AS (
+        -- The promise of the layer: the lowest and highest points of a series
+        -- are the low and the high best.period_stats gives for the window, at
+        -- the same times. An estimated hour counts by its own lowest and
+        -- highest. The cast to real belongs to the ORDER BY only: it makes ties
+        -- fall as they do there. The value itself is given uncast, as there.
+        SELECT DISTINCT ON (p.sensor_id) p.sensor_id,
+               COALESCE(p.min_in_hour, p.value) AS v, p.observed_at AS at, p.basis
+          FROM pts p
+         ORDER BY p.sensor_id, COALESCE(p.min_in_hour, p.value)::real, p.observed_at
+      ), highest AS (
+        SELECT DISTINCT ON (p.sensor_id) p.sensor_id,
+               COALESCE(p.max_in_hour, p.value) AS v, p.observed_at AS at, p.basis
+          FROM pts p
+         ORDER BY p.sensor_id, COALESCE(p.max_in_hour, p.value)::real DESC, p.observed_at
+      ), named AS (
+        -- Every sensor that gets a summary row: each with points, and each
+        -- layer sensor asked for even when it has none, so that "nothing" comes
+        -- with its reason and is never an empty result.
+        SELECT DISTINCT ON (sensor_id) sensor_id, display_name, physical_location,
+               measurement_type, unit, metric
+          FROM (SELECT sensor_id, display_name, physical_location, measurement_type, unit, metric FROM wanted
+                UNION ALL
+                SELECT sensor_id, display_name, physical_location, measurement_type, unit, metric FROM pts) x
+         ORDER BY sensor_id, metric NULLS LAST
+      )
       SELECT observed_at, sensor_id, display_name, physical_location,
-             measurement_type, unit, value, is_estimated
+             measurement_type, unit, value, is_estimated, basis,
+             min_in_hour, max_in_hour, series
         FROM (
-          SELECT r.observed_at,
-                 s.sensor_id,
-                 s.display_name,
-                 s.physical_location,
-                 s.measurement_type,
-                 s.unit,
-                 r.value,
-                 r.is_estimated
-            FROM sensor_readings r
-            JOIN sensors s ON s.sensor_id = r.sensor_id
-           WHERE r.observed_at >= $1::timestamptz
-             AND r.observed_at <  $2::timestamptz
-             AND ($3::text IS NULL OR s.sensor_id = $3)
-             AND s.physical_location ILIKE COALESCE($4, '%')
-             AND ($5::text IS NULL OR s.measurement_type = $5)
-             AND (COALESCE($7, false) OR r.is_estimated = false)
-           ORDER BY r.observed_at DESC
-           LIMIT LEAST(GREATEST(COALESCE($6, 5000), 1), 5000)
-        ) capped
-       ORDER BY sensor_id, observed_at
+          -- One summary row per sensor, ahead of its points.
+          SELECT NULL::timestamptz AS observed_at, n.sensor_id, n.display_name,
+                 n.physical_location, n.measurement_type, n.unit,
+                 NULL::double precision AS value, false AS is_estimated,
+                 COALESCE(s.basis, 'none') AS basis,
+                 NULL::double precision AS min_in_hour,
+                 NULL::double precision AS max_in_hour,
+                 json_build_object(
+                   'points',            COALESCE(s.points, 0),
+                   'points_returned',   COALESCE(s.points_returned, 0),
+                   'truncated',         COALESCE(s.points_returned < s.points, false),
+                   -- How much of the window's END the points still cover. A
+                   -- length, not a timestamp: it can be said aloud as it is.
+                   'hours_returned',    CASE WHEN s.points_returned < s.points
+                                             THEN COALESCE(round((extract(epoch FROM (w.to_ts - s.returned_from)) / 3600)::numeric, 1), 0)::double precision END,
+                   -- A gust has a highest only, and a direction in degrees has
+                   -- neither, as in summarize_period.
+                   'lowest',            CASE WHEN n.metric IS NULL OR n.metric NOT IN ('wind_gust', 'wind_direction')
+                                             THEN round(lo.v::numeric, 3)::double precision END,
+                   'lowest_at_utc',     CASE WHEN n.metric IS NULL OR n.metric NOT IN ('wind_gust', 'wind_direction')
+                                             THEN to_char(lo.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END,
+                   'lowest_basis',      CASE WHEN n.metric IS NULL OR n.metric NOT IN ('wind_gust', 'wind_direction')
+                                             THEN lo.basis END,
+                   'highest',           CASE WHEN n.metric IS DISTINCT FROM 'wind_direction'
+                                             THEN round(hi.v::numeric, 3)::double precision END,
+                   'highest_at_utc',    CASE WHEN n.metric IS DISTINCT FROM 'wind_direction'
+                                             THEN to_char(hi.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END,
+                   'highest_basis',     CASE WHEN n.metric IS DISTINCT FROM 'wind_direction'
+                                             THEN hi.basis END,
+                   'hours_estimated',   COALESCE(s.hours_estimated, 0),
+                   'private_only',      COALESCE(s.private_only, false),
+                   -- Why the layer gives nothing: a reading it withholds.
+                   'note',              (SELECT c.reason
+                                           FROM best.corrections c
+                                          WHERE c.metric = n.metric AND c.kind = 'withhold' AND c.applied
+                                            AND c.from_ts < w.to_ts
+                                            AND (c.to_ts IS NULL OR c.to_ts > w.from_ts)
+                                          ORDER BY c.from_ts DESC LIMIT 1)
+                 ) AS series
+            FROM named n
+           CROSS JOIN win w
+            LEFT JOIN per_sensor s ON s.sensor_id = n.sensor_id
+            LEFT JOIN lowest  lo   ON lo.sensor_id = n.sensor_id
+            LEFT JOIN highest hi   ON hi.sensor_id = n.sensor_id
+          UNION ALL
+          SELECT r.observed_at, r.sensor_id, r.display_name, r.physical_location,
+                 r.measurement_type, r.unit,
+                 CASE WHEN r.metric IS NULL THEN r.value
+                      ELSE round(r.value::numeric, 3)::double precision END,
+                 (r.basis = 'estimated'),
+                 r.basis,
+                 round(r.min_in_hour::numeric, 3)::double precision,
+                 round(r.max_in_hour::numeric, 3)::double precision,
+                 NULL::json
+            FROM ranked r, win w
+           WHERE r.rn <= w.row_cap
+        ) out
+       ORDER BY sensor_id, observed_at NULLS FIRST
 
   summarize_period:
     kind: postgres-sql
