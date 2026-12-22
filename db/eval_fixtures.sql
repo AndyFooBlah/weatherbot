@@ -10,6 +10,10 @@
 --       (6h afternoon hole → gap-detection and estimate cases).
 --   F2  three known events at fixed offsets (event-recall cases with
 --       exact expected answers).
+--   F1b the same six hours marked ESTIMATED in the eval copy of the
+--       best-estimate layer (schema `best`, when it was seeded), so the
+--       layer agrees with the raw table it sits on: a known recent day with
+--       both measured and estimated hours.
 --   F3  eval_fixtures manifest table recording what F1 deleted, so
 --       ground-truth SQL never has to re-derive it.
 
@@ -29,6 +33,7 @@ DECLARE
   gap_start timestamptz;
   gap_end   timestamptz;
   removed   integer;
+  marked    integer := 0;
 BEGIN
   SELECT r.sensor_id INTO target_sensor
     FROM sensor_readings r
@@ -55,16 +60,33 @@ BEGIN
      AND observed_at <  gap_end;
   GET DIAGNOSTICS removed = ROW_COUNT;
 
+  -- F1b: in production the layer never calls an hour "measured" when the
+  -- raw table has no readings for it. The deletion above creates exactly
+  -- that, so the same hours become estimates in the layer's copy. Each hour
+  -- keeps its value (the mean of the readings just removed), which makes the
+  -- "estimate" a realistic one with a known answer. Feels-like is computed
+  -- from temperature, so it follows. best.daily is left as copied.
+  IF to_regclass('best.hourly') IS NOT NULL THEN
+    UPDATE best.hourly
+       SET basis = 'estimated', source = 'neighbors', n_readings = 0,
+           n_sources = 5, lo = value - 2, hi = value + 2
+     WHERE metric IN ('temperature', 'feels_like')
+       AND hour_start >= gap_start AND hour_start < gap_end
+       AND basis IN ('measured', 'corrected');
+    GET DIAGNOSTICS marked = ROW_COUNT;
+  END IF;
+
   INSERT INTO eval_fixtures (fixture_id, detail)
   VALUES ('F1_outdoor_gap', jsonb_build_object(
             'sensor_id', target_sensor,
             'gap_start_utc', gap_start,
             'gap_end_utc', gap_end,
-            'rows_removed', removed))
+            'rows_removed', removed,
+            'layer_hours_marked', marked))
   ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
 
-  RAISE NOTICE 'F1: removed % rows from % between % and %',
-    removed, target_sensor, gap_start, gap_end;
+  RAISE NOTICE 'F1: removed % rows from % between % and %; % layer hours marked estimated',
+    removed, target_sensor, gap_start, gap_end, marked;
 END $$;
 
 -- F2: known events at fixed offsets from now (all source='eval_fixture'
