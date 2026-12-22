@@ -534,11 +534,11 @@ tools:
         - hours_missing           hours of the window with no value at all
                                   (never counted as zero rain)
         - gauge_offline           true when the gauge has stopped
-                                  reporting (nothing for 20 minutes) and
-                                  the window reaches past its last
-                                  reading: the latest part of the figure
-                                  is then an estimate or missing. False
-                                  otherwise.
+                                  reporting and the window, cut at the
+                                  present, runs more than 20 minutes
+                                  past its last reading: the latest part
+                                  of the figure is then an estimate or
+                                  missing. False otherwise.
         - excluded_inches         water in the window that was NOT rain
                                   and is not in rain_inches (0 if none)
         - excluded_reasons        what that water was, or null
@@ -635,9 +635,12 @@ tools:
                   ELSE 'measured' END                             AS basis,
              round(e.hours_estimated::numeric, 1)                 AS hours_estimated,
              round(COALESCE(l.hours_unknown, 0)::numeric, 1)      AS hours_missing,
-             -- Silent now, and the window reaches into the silence.
-             COALESCE((SELECT ls.last_at < w.now_ts - interval '20 minutes'
-                              AND $2::timestamptz > ls.last_at
+             -- The window, cut at the present, runs more than 20 minutes
+             -- past the gauge's last reading. Those are the 20 minutes the
+             -- layer allows before it stops calling time measured, so a
+             -- day the gauge covered up to its last five-minute reading is
+             -- not flagged, however long the gauge has been silent since.
+             COALESCE((SELECT ls.last_at < w.to_ts - interval '20 minutes'
                          FROM (SELECT (SELECT r.observed_at
                                          FROM sensor_readings r
                                         WHERE r.sensor_id = g.sensor_id
