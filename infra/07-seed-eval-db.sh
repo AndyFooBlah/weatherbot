@@ -15,9 +15,10 @@
 #   3. Synthetic fixtures (db/eval_fixtures.sql): a known sensor gap and
 #      known events at fixed offsets from "now", for estimate and
 #      event-recall eval cases with computable ground truth. The fixtures
-#      also FREEZE THE TOOLS' CLOCK (public.tool_now(), migration 010) at
-#      the copy's newest house reading, and stage an offline outdoor sensor
-#      and still air at that instant for the current-conditions cases.
+#      also FREEZE THE TOOLS' CLOCK (public.tool_now(), migration 010) one
+#      minute after the copy's newest house reading, and stage an offline
+#      outdoor sensor, still air and a silent rain gauge at that instant
+#      for the current-conditions and rain cases.
 #   4. Grants for the toolbox SA (re-applied every seed because the
 #      database is recreated).
 #

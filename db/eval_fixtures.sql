@@ -17,10 +17,13 @@
 --   F3  eval_fixtures manifest table recording what F1 deleted, so
 --       ground-truth SQL never has to re-derive it.
 --   F4  FROZEN CLOCK: public.tool_now() (migration 010) is replaced with
---       the instant of the copy's newest house reading. A seeded copy stops
---       receiving readings, so against the real clock every sensor would be
---       "offline" twenty minutes after seeding. F5 and F6 are defined
---       relative to this instant, not to now().
+--       an instant one minute after the copy's newest house reading. A
+--       seeded copy stops receiving readings, so against the real clock
+--       every sensor would be "offline" twenty minutes after seeding. One
+--       minute after, not at, the reading: in production a reading is
+--       always older than now(), and a window that ends "now" (exclusive)
+--       must still contain it. F5 and F6 are defined relative to this
+--       instant, not to now().
 --   F5  OUTDOOR SENSOR OFFLINE: the house's outdoor temperature, humidity,
 --       dew point and feels-like sensors fall silent from the start of the
 --       layer's newest hour, and that hour becomes an estimate in the
@@ -30,6 +33,12 @@
 --   F6  CALM AIR: the newest wind speed and gust readings are set under the
 --       still-air ceilings, with no new peak on the running daily maximum,
 --       so the current wind speed is 0 and "corrected".
+--   F7  RAIN GAUGE SILENT: the rain gauge's readings are removed from the
+--       start of the hour that holds (frozen clock - 25 minutes), so at the
+--       frozen clock it has been silent for 25 to 85 minutes. Any hour the
+--       layer had already built for that time is marked a dry estimate.
+--       rain_total reports gauge_offline for every window that reaches
+--       past the gauge's last reading, and for no other window.
 
 BEGIN;
 
@@ -123,7 +132,7 @@ VALUES ('F2_known_events', jsonb_build_object(
           'offsets', jsonb_build_array('2d3h', '5d8h', '9d1h')))
 ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
 
--- F4, F5, F6: the frozen clock and the state of the outdoor sensors at it.
+-- F4 to F7: the frozen clock and the state of the outdoor sensors at it.
 DO $$
 DECLARE
   has_layer   boolean := to_regclass('best.house_sensors') IS NOT NULL
@@ -135,11 +144,13 @@ DECLARE
   marked      integer := 0;
   speed_id    text;
   gust_id     text;
+  gauge_id    text;
+  gauge_from  timestamptz;
   peak_id     text;
   newest      timestamptz;
 BEGIN
-  -- F4. The newest reading of the house's own outdoor sensors; without the
-  -- layer, the newest reading of all.
+  -- F4. One minute after the newest reading of the house's own outdoor
+  -- sensors; without the layer, of the newest reading of all.
   IF has_layer THEN
     SELECT max(r.observed_at) INTO frozen
       FROM best.house_sensors hs
@@ -151,6 +162,7 @@ BEGIN
   IF frozen IS NULL THEN
     RAISE EXCEPTION 'no readings at all: cannot freeze the clock';
   END IF;
+  frozen := frozen + interval '1 minute';
 
   EXECUTE format(
     'CREATE OR REPLACE FUNCTION public.tool_now() RETURNS timestamptz '
@@ -238,6 +250,41 @@ BEGIN
             'wind_speed_mph', 3.8, 'wind_gust_mph', 4.5))
   ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
   RAISE NOTICE 'F6: newest wind speed and gust readings set to still air';
+
+  -- F7. The rain gauge, silent at the frozen instant. The hour is chosen
+  -- so that the silence is always longer than the 20 minutes after which
+  -- the layer and rain_total call a gauge silent.
+  gauge_from := date_trunc('hour', frozen - interval '25 minutes', 'UTC');
+  SELECT sensor_id INTO gauge_id FROM best.house_sensors WHERE metric = 'rain';
+  IF gauge_id IS NULL THEN
+    RAISE NOTICE 'F7 skipped: the layer names no rain gauge';
+  ELSE
+    DELETE FROM sensor_readings
+     WHERE sensor_id = gauge_id
+       AND observed_at >= gauge_from;
+    GET DIAGNOSTICS removed = ROW_COUNT;
+
+    -- As in F1b and F5: no hour is "measured" without readings. A dry
+    -- estimate keeps every rainfall total in the copy what the gauge's
+    -- remaining readings say it is.
+    UPDATE best.hourly
+       SET basis = 'estimated', source = 'neighbors', value = 0,
+           lo = 0, hi = 0, n_readings = 0, n_sources = 5,
+           private_only = false
+     WHERE metric = 'rain'
+       AND hour_start >= gauge_from
+       AND basis <> 'none';
+    GET DIAGNOSTICS marked = ROW_COUNT;
+
+    INSERT INTO eval_fixtures (fixture_id, detail)
+    VALUES ('F7_rain_gauge_silent', jsonb_build_object(
+              'silent_from_utc', gauge_from,
+              'rows_removed', removed,
+              'layer_hours_marked', marked))
+    ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+    RAISE NOTICE 'F7: rain gauge silent from % (% rows removed, % layer hours marked estimated)',
+      gauge_from, removed, marked;
+  END IF;
 END $$;
 
 COMMIT;
