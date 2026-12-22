@@ -257,22 +257,43 @@ tools:
     kind: postgres-sql
     source: weatherbot-pg
     description: |
-      Aggregate stats (min / max / avg / count) over a date range, grouped
-      by sensor. Use for "weather last week", "how hot did the pool get
-      this month", "average humidity yesterday".
+      Lowest, highest and average over a date range, one row per sensor.
+      Use for "weather last week", "how hot did the pool get this month",
+      "average humidity yesterday", "strongest gust since 5 PM".
 
-      NOT for rainfall amounts: use rain_total. The rain sensors are
-      running counters sampled every few minutes, so neither their sum nor
-      their average over a window is a rainfall.
+      NOT for rainfall amounts: use rain_total.
 
-      Optional filters (same as latest_observation) scope the aggregation:
+      Optional filters (same as latest_observation) scope the result:
         - location           ("Pool", "Outdoor", ...)
-        - measurement_type   ("temperature", "rain_total", "wind_gust", ...)
+        - measurement_type   ("temperature", "wind_gust", "humidity", ...)
         - station_id
 
-      Returns one row per matching sensor. `total_value` is the plain sum
-      of the readings in the window; it is informational only and is never
-      a rainfall total (see rain_total).
+      WHEN a low or a high happened: pass include_times=true, and every
+      row carries min_at_utc and max_at_utc. They are UTC timestamps, not
+      local time. Ask for them ONLY when the user asked when ("what time",
+      "when was it coldest", "which day was hottest"); otherwise both
+      columns are null.
+
+      The house's OUTDOOR WEATHER (temperature, dew point, humidity,
+      pressure, wind speed, wind gust, feels-like) is answered from the
+      best-estimate record: the house's own readings where its sensors
+      were sound, corrected for known faults, and an estimate from nearby
+      stations where the house was silent. For those rows:
+        - basis is the weakest thing the row rests on: "measured",
+          "corrected" or "estimated". min_basis / max_basis say what the
+          low and the high themselves rest on.
+        - hours_measured / hours_estimated / hours_missing say how the
+          period divides. hours_missing is time with no value at all.
+        - avg_lo / avg_hi, when present, bound the average.
+        - Wind gust has a highest only (min_value and avg_value are null).
+        - Pressure is at sea level. Wind direction is not summarized.
+
+      Every other sensor (rooms, pool, office, air quality, ...) is
+      answered from its own readings: basis is "measured",
+      observation_count is the number of readings, and the hour columns
+      are null.
+
+      A sensor with nothing in the window returns no row.
     parameters:
       - name: from_ts
         type: string
@@ -292,38 +313,110 @@ tools:
         type: string
         description: Optional MAC address.
         required: false
-      - name: include_estimates
+      - name: include_times
         type: boolean
         description: |
-          Default false → aggregate only real measurements. Set true to also
-          fold in gap-fill ESTIMATED readings, which gives a less
-          gap-distorted average over windows that span sensor outages. The
-          result always reports estimated_count; if it's > 0 and you used
-          estimates, tell the user the average includes estimated fill.
+          Default false. Set true ONLY when the user asked WHEN a low or a
+          high happened; the rows then carry min_at_utc / max_at_utc (UTC).
         required: false
     statement: |
+      WITH wanted AS MATERIALIZED (
+        -- The house sensors the best-estimate layer speaks for that pass
+        -- this call's filters.
+        SELECT hs.metric, s.sensor_id, s.display_name, s.physical_location,
+               s.measurement_type, s.unit
+          FROM best.house_sensors hs
+          JOIN sensors s ON s.sensor_id = hs.sensor_id
+         WHERE s.physical_location ILIKE COALESCE($3, '%')
+           AND ($4::text IS NULL OR s.measurement_type = $4)
+           AND ($5::text IS NULL OR s.station_id      = $5)
+      ), ask AS (
+        -- One row when the layer is needed at all, none otherwise, so a
+        -- question about the pool does not pay for the house's statistics.
+        -- The layer's function takes its window from this row, which is
+        -- what keeps it from running when the row is absent.
+        SELECT $1::timestamptz AS from_ts, $2::timestamptz AS to_ts
+         WHERE EXISTS (SELECT 1 FROM wanted)
+      )
+      -- The layer answers for the house's outdoor weather. Its rules
+      -- (corrections, set-aside readings, estimates) live in schema `best`;
+      -- this tool only labels the rows with the sensor catalog.
+      SELECT w.sensor_id,
+             w.display_name,
+             w.physical_location,
+             w.measurement_type,
+             w.unit,
+             round(h.min_value::numeric, 3)        AS min_value,
+             CASE WHEN COALESCE($6::boolean, false) THEN h.min_at END AS min_at_utc,
+             round(h.max_value::numeric, 3)        AS max_value,
+             CASE WHEN COALESCE($6::boolean, false) THEN h.max_at END AS max_at_utc,
+             round(h.mean_value::numeric, 3)       AS avg_value,
+             round(h.mean_lo::numeric, 3)          AS avg_lo,
+             round(h.mean_hi::numeric, 3)          AS avg_hi,
+             h.basis,
+             h.min_basis,
+             h.max_basis,
+             round((h.hours_measured + h.hours_corrected)::numeric, 1) AS hours_measured,
+             round(h.hours_estimated::numeric, 1)  AS hours_estimated,
+             round(h.hours_none::numeric, 1)       AS hours_missing,
+             NULL::bigint                          AS observation_count
+        FROM ask a
+       CROSS JOIN LATERAL best.period_stats(a.from_ts, a.to_ts) h
+        JOIN wanted w ON w.metric = h.metric
+       WHERE h.basis <> 'none'
+      UNION ALL
+      -- Everything the layer does not cover: plain statistics of the
+      -- sensor's own readings. Every house sensor the layer names is left
+      -- out here, including the ones it does not summarize (the rain
+      -- counter, whose rainfall is rain_total's job, and wind direction,
+      -- whose average in degrees means nothing). So is the console's
+      -- running daily gust maximum: the layer's gust already counts it,
+      -- and its own readings answer the wrong question for any window
+      -- that does not start at midnight ("strongest gust since 5 PM"
+      -- would report a gust from the morning).
       SELECT s.sensor_id,
              s.display_name,
              s.physical_location,
              s.measurement_type,
              s.unit,
-             count(*)                              AS observation_count,
-             count(*) FILTER (WHERE r.is_estimated) AS estimated_count,
-             min(r.value)                          AS min_value,
-             max(r.value)                          AS max_value,
-             avg(r.value)::numeric(10,3)           AS avg_value,
-             sum(r.value)::numeric(12,3)           AS total_value
+             round(min(r.value)::numeric, 3),
+             -- When the extreme happened, in one pass and without a sort:
+             -- arrays compare element by element, so the smallest
+             -- [value, time] pair is the first reading at the lowest value,
+             -- and the largest [value, -time] pair the first at the highest.
+             -- The CASE sits inside the aggregate so that a call that did
+             -- not ask for times builds no arrays at all.
+             to_timestamp((min(CASE WHEN COALESCE($6::boolean, false)
+               THEN ARRAY[r.value, extract(epoch FROM r.observed_at)::float8] END))[2]),
+             round(max(r.value)::numeric, 3),
+             to_timestamp(-(max(CASE WHEN COALESCE($6::boolean, false)
+               THEN ARRAY[r.value, -extract(epoch FROM r.observed_at)::float8] END))[2]),
+             round(avg(r.value)::numeric, 3),
+             NULL::numeric,
+             NULL::numeric,
+             'measured',
+             'measured',
+             'measured',
+             NULL::numeric,
+             NULL::numeric,
+             NULL::numeric,
+             count(*)
         FROM sensor_readings r
         JOIN sensors s ON s.sensor_id = r.sensor_id
        WHERE r.observed_at >= $1::timestamptz
          AND r.observed_at <  $2::timestamptz
+         AND NOT r.is_estimated
          AND s.physical_location ILIKE COALESCE($3, '%')
          AND ($4::text IS NULL OR s.measurement_type = $4)
-         AND (COALESCE($6, false) OR r.is_estimated = false)
          AND ($5::text IS NULL OR s.station_id      = $5)
+         AND s.sensor_id NOT IN (
+               SELECT sensor_id FROM best.house_sensors
+               UNION
+               SELECT peak_sensor_id FROM best.house_sensors
+                WHERE peak_sensor_id IS NOT NULL)
        GROUP BY s.sensor_id, s.display_name, s.physical_location,
                 s.measurement_type, s.unit
-       ORDER BY s.physical_location, s.measurement_type, s.display_name
+       ORDER BY physical_location, measurement_type, display_name
 
   rain_total:
     kind: postgres-sql
