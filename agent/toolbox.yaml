@@ -255,7 +255,8 @@ tools:
       observed_at and value are null, and "series" holds
         - points             how many points the window has
         - truncated          true when the points below are CUT SHORT (see
-                             row_limit); they then start at returned_from_utc
+                             row_limit). They then cover only the LAST
+                             hours_returned hours of the window.
         - lowest / highest   of the WHOLE window, with lowest_at_utc /
                              highest_at_utc (UTC) and lowest_basis /
                              highest_basis. They equal summarize_period's
@@ -451,8 +452,10 @@ tools:
                    'points',            COALESCE(s.points, 0),
                    'points_returned',   COALESCE(s.points_returned, 0),
                    'truncated',         COALESCE(s.points_returned < s.points, false),
-                   'returned_from_utc', CASE WHEN s.points_returned < s.points
-                                             THEN to_char(s.returned_from AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END,
+                   -- How much of the window's END the points still cover. A
+                   -- length, not a timestamp: it can be said aloud as it is.
+                   'hours_returned',    CASE WHEN s.points_returned < s.points
+                                             THEN COALESCE(round((extract(epoch FROM (w.to_ts - s.returned_from)) / 3600)::numeric, 1), 0)::double precision END,
                    -- A gust has a highest only, and a direction in degrees has
                    -- neither, as in summarize_period.
                    'lowest',            CASE WHEN n.metric IS NULL OR n.metric NOT IN ('wind_gust', 'wind_direction')
@@ -471,13 +474,14 @@ tools:
                    'private_only',      COALESCE(s.private_only, false),
                    -- Why the layer gives nothing: a reading it withholds.
                    'note',              (SELECT c.reason
-                                           FROM best.corrections c, win w
+                                           FROM best.corrections c
                                           WHERE c.metric = n.metric AND c.kind = 'withhold' AND c.applied
                                             AND c.from_ts < w.to_ts
                                             AND (c.to_ts IS NULL OR c.to_ts > w.from_ts)
                                           ORDER BY c.from_ts DESC LIMIT 1)
                  ) AS series
             FROM named n
+           CROSS JOIN win w
             LEFT JOIN per_sensor s ON s.sensor_id = n.sensor_id
             LEFT JOIN lowest  lo   ON lo.sensor_id = n.sensor_id
             LEFT JOIN highest hi   ON hi.sensor_id = n.sensor_id
