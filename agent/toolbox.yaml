@@ -369,7 +369,11 @@ tools:
       -- sensor's own readings. Every house sensor the layer names is left
       -- out here, including the ones it does not summarize (the rain
       -- counter, whose rainfall is rain_total's job, and wind direction,
-      -- whose average in degrees means nothing).
+      -- whose average in degrees means nothing). So is the console's
+      -- running daily gust maximum: the layer's gust already counts it,
+      -- and its own readings answer the wrong question for any window
+      -- that does not start at midnight ("strongest gust since 5 PM"
+      -- would report a gust from the morning).
       SELECT s.sensor_id,
              s.display_name,
              s.physical_location,
@@ -405,7 +409,11 @@ tools:
          AND s.physical_location ILIKE COALESCE($3, '%')
          AND ($4::text IS NULL OR s.measurement_type = $4)
          AND ($5::text IS NULL OR s.station_id      = $5)
-         AND s.sensor_id NOT IN (SELECT sensor_id FROM best.house_sensors)
+         AND s.sensor_id NOT IN (
+               SELECT sensor_id FROM best.house_sensors
+               UNION
+               SELECT peak_sensor_id FROM best.house_sensors
+                WHERE peak_sensor_id IS NOT NULL)
        GROUP BY s.sensor_id, s.display_name, s.physical_location,
                 s.measurement_type, s.unit
        ORDER BY physical_location, measurement_type, display_name
