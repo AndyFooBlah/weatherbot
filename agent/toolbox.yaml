@@ -262,6 +262,16 @@ tools:
                              highest_basis. They equal summarize_period's
                              low and high for the same window.
         - hours_estimated    hours of the window that are estimates
+        - hours_with_values / hours_missing
+                             how the window divides for the house's
+                             outdoor weather; hours_missing is time with
+                             no value at all (no reading, no estimate)
+        - partial            true when MORE THAN AN HOUR AND A HALF of the
+                             window has no value at all: the points, the
+                             lowest and the highest then cover only part
+                             of it. The summary's basis is then "partial"
+                             and series.coverage says it in a sentence.
+                             The same rule as summarize_period's partial.
         - note               the reason, where the record withholds this
                              sensor's readings
       Take a range ("it stayed between X and Y") from lowest and highest,
@@ -535,17 +545,26 @@ tools:
                        ELSE ((b.at AT TIME ZONE win.tz)::date - DATE '2000-01-01') / (win.bucket_hours / 24) END,
                   CASE WHEN win.bucket_hours < 24
                        THEN floor(extract(hour FROM (b.at AT TIME ZONE win.tz)) / win.bucket_hours) END
-      ), bucket_stats AS (
-        -- BUCKET MODE ONLY: the lowest and highest of the whole window for
-        -- the house's outdoor weather, from the layer's own period
-        -- statistics. They are what summarize_period gives, by construction.
-        -- Outside bucket mode the window handed over is empty.
-        SELECT s.metric, s.min_value, s.min_at, s.min_basis, s.max_value, s.max_at, s.max_basis
+      ), layer_stats AS MATERIALIZED (
+        -- The layer's own period statistics for the house's outdoor
+        -- weather, read ONCE in both forms of the answer. They are what
+        -- summarize_period gives, by construction: the window's coverage
+        -- (hours with a value, hours with none) in both forms, and its
+        -- lowest and highest in bucket mode. With no layer sensor asked
+        -- for, the window handed over is empty.
+        SELECT s.metric, s.min_value, s.min_at, s.min_basis, s.max_value, s.max_at, s.max_basis,
+               s.hours_measured + s.hours_corrected + s.hours_estimated AS hours_with_values,
+               s.hours_none
           FROM win
          CROSS JOIN LATERAL best.period_stats(
                  win.from_ts,
-                 CASE WHEN win.bucket_hours IS NOT NULL AND EXISTS (SELECT 1 FROM wanted)
+                 CASE WHEN EXISTS (SELECT 1 FROM wanted)
                       THEN win.to_ts ELSE win.from_ts END) s
+      ), bucket_stats AS (
+        -- BUCKET MODE ONLY: the lowest and highest of the whole window.
+        SELECT s.metric, s.min_value, s.min_at, s.min_basis, s.max_value, s.max_at, s.max_basis
+          FROM win
+         CROSS JOIN layer_stats s
          WHERE win.bucket_hours IS NOT NULL
       ), pts AS (
         -- The layer's points. Its rules (corrections, set-aside readings,
@@ -691,7 +710,12 @@ tools:
           SELECT NULL::timestamptz AS observed_at, n.sensor_id, n.display_name,
                  n.physical_location, n.measurement_type, n.unit,
                  NULL::double precision AS value, false AS is_estimated,
-                 COALESCE(s.basis, 'none') AS basis,
+                 -- PARTIAL COVERAGE (weatherbot#97), as in summarize_period
+                 -- and by the same allowance of an hour and a half: keep
+                 -- the two in step. A series with no point at all stays
+                 -- "none": that is nothing, not part of something.
+                 CASE WHEN COALESCE(s.points, 0) > 0 AND ls.hours_none > 1.5
+                      THEN 'partial' ELSE COALESCE(s.basis, 'none') END AS basis,
                  NULL::double precision AS min_in_hour,
                  NULL::double precision AS max_in_hour,
                  NULL::json             AS bucket,
@@ -721,6 +745,21 @@ tools:
                    'highest_basis',     CASE WHEN n.metric IS DISTINCT FROM 'wind_direction'
                                              THEN hi.basis END,
                    'hours_estimated',   COALESCE(s.hours_estimated, 0),
+                   -- How the window divides, from the layer's period
+                   -- statistics; null for a sensor outside them.
+                   'hours_with_values', round(ls.hours_with_values::numeric, 1)::double precision,
+                   'hours_missing',     round(ls.hours_none::numeric, 1)::double precision,
+                   'partial',           CASE WHEN ls.metric IS NOT NULL
+                                             THEN COALESCE(s.points, 0) > 0 AND ls.hours_none > 1.5 END,
+                   'coverage',          CASE WHEN COALESCE(s.points, 0) > 0 AND ls.hours_none > 1.5 THEN
+                                          'PARTIAL: these points and figures cover '
+                                          || trim(trailing '.' from trim(trailing '0' from round(ls.hours_with_values::numeric, 1)::text))
+                                          || ' of the '
+                                          || trim(trailing '.' from trim(trailing '0' from round((ls.hours_with_values + ls.hours_none)::numeric, 1)::text))
+                                          || ' hours in the period. '
+                                          || trim(trailing '.' from trim(trailing '0' from round(ls.hours_none::numeric, 1)::text))
+                                          || ' hours have no reading and no estimate, so the real low or high may lie in them.'
+                                        END,
                    'private_only',      COALESCE(s.private_only, false),
                    -- Why the layer gives nothing: a reading it withholds.
                    'note',              COALESCE(
@@ -740,6 +779,7 @@ tools:
             LEFT JOIN per_sensor s ON s.sensor_id = n.sensor_id
             LEFT JOIN lowest  lo   ON lo.sensor_id = n.sensor_id
             LEFT JOIN highest hi   ON hi.sensor_id = n.sensor_id
+            LEFT JOIN layer_stats ls ON ls.metric = n.metric
           UNION ALL
           SELECT r.observed_at, r.sensor_id, r.display_name, r.physical_location,
                  r.measurement_type, r.unit,
@@ -790,18 +830,26 @@ tools:
       were sound, corrected for known faults, and an estimate from nearby
       stations where the house was silent. For those rows:
         - basis is the weakest thing the row rests on: "measured",
-          "corrected" or "estimated". min_basis / max_basis say what the
-          low and the high themselves rest on.
+          "corrected" or "estimated"; or "partial" (below). min_basis /
+          max_basis say what the low and the high themselves rest on.
         - hours_measured / hours_estimated / hours_missing say how the
-          period divides. hours_missing is time with no value at all.
+          period divides. hours_missing is time with no value at all,
+          and hours_with_values is the rest. The period ends at the
+          present: time that has not happened yet is not counted.
+        - partial = true means MORE THAN AN HOUR AND A HALF of the period
+          has no value at all (no reading and no estimate), so the low,
+          the high and the average cover only part of it and the real
+          low or high may lie in the missing hours. basis is then
+          "partial", and coverage says it in a sentence. When partial is
+          false, coverage is null and the figures stand for the period.
         - avg_lo / avg_hi, when present, bound the average.
         - Wind gust has a highest only (min_value and avg_value are null).
         - Pressure is at sea level. Wind direction is not summarized.
 
       Every other sensor (rooms, pool, office, air quality, ...) is
       answered from its own readings: basis is "measured",
-      observation_count is the number of readings, and the hour columns
-      are null.
+      observation_count is the number of readings, and the hour columns,
+      partial and coverage are null.
 
       A sensor with nothing in the window returns no row.
     parameters:
@@ -844,8 +892,12 @@ tools:
         -- One row when the layer is needed at all, none otherwise, so a
         -- question about the pool does not pay for the house's statistics.
         -- The layer's function takes its window from this row, which is
-        -- what keeps it from running when the row is absent.
-        SELECT $1::timestamptz AS from_ts, $2::timestamptz AS to_ts
+        -- what keeps it from running when the row is absent. The window
+        -- is cut at the tools' clock, as in rain_total and
+        -- observations_in_range: time that has not happened yet is not
+        -- time without a value.
+        SELECT $1::timestamptz AS from_ts,
+               LEAST($2::timestamptz, public.tool_now()) AS to_ts
          WHERE EXISTS (SELECT 1 FROM wanted)
       )
       -- The layer answers for the house's outdoor weather. Its rules
@@ -863,13 +915,36 @@ tools:
              round(h.mean_value::numeric, 3)       AS avg_value,
              round(h.mean_lo::numeric, 3)          AS avg_lo,
              round(h.mean_hi::numeric, 3)          AS avg_hi,
-             h.basis,
+             -- PARTIAL COVERAGE (weatherbot#97). A low, a high or an
+             -- average over a period with hours that have no value at
+             -- all is not the period's figure, and the row must say so
+             -- where it cannot be missed: basis "partial", the flag, and
+             -- a sentence. The allowance is an hour and a half. A healthy
+             -- layer leaves at most 1 h 25 min without a value (the hour
+             -- still being built while a sensor is silent), and no built
+             -- hour of these metrics is without one, so more than that
+             -- means hours nothing could fill; and two missing afternoon
+             -- hours can hold a day's peak, so two must be flagged. The
+             -- same 1.5 is in observations_in_range and rain_total: keep
+             -- the three in step.
+             CASE WHEN h.hours_none > 1.5 THEN 'partial' ELSE h.basis END AS basis,
              h.min_basis,
              h.max_basis,
              round((h.hours_measured + h.hours_corrected)::numeric, 1) AS hours_measured,
              round(h.hours_estimated::numeric, 1)  AS hours_estimated,
              round(h.hours_none::numeric, 1)       AS hours_missing,
-             NULL::bigint                          AS observation_count
+             NULL::bigint                          AS observation_count,
+             round((h.hours_measured + h.hours_corrected + h.hours_estimated)::numeric, 1) AS hours_with_values,
+             (h.hours_none > 1.5)                  AS partial,
+             CASE WHEN h.hours_none > 1.5 THEN
+               'PARTIAL: these figures cover '
+               || trim(trailing '.' from trim(trailing '0' from round((h.hours_measured + h.hours_corrected + h.hours_estimated)::numeric, 1)::text))
+               || ' of the '
+               || trim(trailing '.' from trim(trailing '0' from round((h.hours_measured + h.hours_corrected + h.hours_estimated + h.hours_none)::numeric, 1)::text))
+               || ' hours in the period. '
+               || trim(trailing '.' from trim(trailing '0' from round(h.hours_none::numeric, 1)::text))
+               || ' hours have no reading and no estimate, so the real low or high may lie in them.'
+             END                                   AS coverage
         FROM ask a
        CROSS JOIN LATERAL best.period_stats(a.from_ts, a.to_ts) h
         JOIN wanted w ON w.metric = h.metric
@@ -910,7 +985,10 @@ tools:
              NULL::numeric,
              NULL::numeric,
              NULL::numeric,
-             count(*)
+             count(*),
+             NULL::numeric,
+             NULL::boolean,
+             NULL::text
         FROM sensor_readings r
         JOIN sensors s ON s.sensor_id = r.sensor_id
        WHERE r.observed_at >= $1::timestamptz
@@ -964,12 +1042,21 @@ tools:
                                   measured
         - estimated_inches        the part that is an estimate from nearby
                                   stations. The two add up to rain_inches.
-        - basis                   "measured": all of it is the gauge's.
-                                  "estimated": some or all of the window
-                                  is an estimate. "none": no figure.
+        - basis                   as the best-estimate record gives it.
+                                  "measured": the gauge covered the whole
+                                  window. "estimated": some of the window
+                                  is an estimate, or has no value at all.
+                                  "none": no figure.
         - hours_estimated         hours of the window that are estimates
-        - hours_missing           hours of the window with no value at all
-                                  (never counted as zero rain)
+        - hours_missing           hours of the window with no value at all:
+                                  no gauge reading and no estimate. Rain
+                                  that fell in them is NOT in rain_inches.
+        - partial                 true when MORE THAN AN HOUR AND A HALF of
+                                  the window has no value at all.
+                                  rain_inches is then a FLOOR: at least
+                                  that much fell, and coverage says so in
+                                  a sentence. False otherwise, and
+                                  coverage is null.
         - gauge_offline           true when the gauge has stopped
                                   reporting and the window, cut at the
                                   present, runs more than 20 minutes
@@ -1067,11 +1154,37 @@ tools:
              f.measured_inches,
              GREATEST(COALESCE(f.rain_inches, f.measured_inches)
                       - f.measured_inches, 0)                     AS estimated_inches,
+             -- The layer's own basis (weatherbot#98), so that the tool and
+             -- the layer cannot disagree: a window with hours the layer
+             -- knows nothing about is not "measured", whatever the gauge
+             -- counted in the rest of it. One case is the tool's alone: a
+             -- window the layer gives no figure for, where the gauge's own
+             -- sum is shown (see figures). That is a figure with time it
+             -- does not cover, which the layer would call "estimated".
              CASE WHEN f.rain_inches IS NULL   THEN 'none'
-                  WHEN e.hours_estimated > 0   THEN 'estimated'
-                  ELSE 'measured' END                             AS basis,
+                  WHEN l.basis <> 'none'       THEN l.basis
+                  ELSE 'estimated' END                            AS basis,
              round(e.hours_estimated::numeric, 1)                 AS hours_estimated,
              round(COALESCE(l.hours_unknown, 0)::numeric, 1)      AS hours_missing,
+             -- PARTIAL COVERAGE. Hours with no value add nothing to the
+             -- total, so past the allowance the total is a floor and the
+             -- row says so where it cannot be missed. The allowance is
+             -- the hour and a half of summarize_period and
+             -- observations_in_range (keep the three in step): what a
+             -- healthy layer leaves at the trailing edge while the gauge
+             -- is silent, which gauge_offline already announces.
+             (f.rain_inches IS NOT NULL
+              AND COALESCE(l.hours_unknown, 0) > 1.5)             AS partial,
+             CASE WHEN f.rain_inches IS NOT NULL
+                   AND COALESCE(l.hours_unknown, 0) > 1.5 THEN
+               'PARTIAL: rain_inches is a floor, at least that much. It counts '
+               || trim(trailing '.' from trim(trailing '0' from round((extract(epoch FROM w.to_ts - w.from_ts) / 3600.0 - l.hours_unknown)::numeric, 1)::text))
+               || ' of the '
+               || trim(trailing '.' from trim(trailing '0' from round((extract(epoch FROM w.to_ts - w.from_ts) / 3600.0)::numeric, 1)::text))
+               || ' hours in the window. '
+               || trim(trailing '.' from trim(trailing '0' from round(l.hours_unknown::numeric, 1)::text))
+               || ' hours have no gauge reading and no estimate, and any rain in them is not counted.'
+             END                                                  AS coverage,
              -- The window, cut at the present, runs more than 20 minutes
              -- past the gauge's last reading. Those are the 20 minutes the
              -- layer allows before it stops calling time measured, so a
