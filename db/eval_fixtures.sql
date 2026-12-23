@@ -39,6 +39,16 @@
 --       layer had already built for that time is marked a dry estimate.
 --       rain_total reports gauge_offline for every window that reaches
 --       past the gauge's last reading, and for no other window.
+--   F8  A DAY WITH HOURS THAT HAVE NO VALUE: 20 days ago, 12:00 to 16:00
+--       local, the outdoor temperature has no reading and the layer's copy
+--       has no estimate either (temperature and feels-like, basis "none").
+--       That is what a silent sensor leaves when nothing nearby can fill
+--       in, and what a layer that has fallen behind leaves at the end of
+--       a period. The day's low, high and average then cover 20 of its
+--       24 hours, and the missing four are the afternoon, where a day's
+--       high usually is: summarize_period and the series summary must
+--       say "partial" (weatherbot#97). Twenty days back keeps it clear of
+--       the cases that ask about the last one or two weeks.
 
 BEGIN;
 
@@ -110,6 +120,60 @@ BEGIN
 
   RAISE NOTICE 'F1: removed % rows from % between % and %; % layer hours marked estimated',
     removed, target_sensor, gap_start, gap_end, marked;
+END $$;
+
+-- F8: four afternoon hours, 20 days ago, with no value at all.
+DO $$
+DECLARE
+  target_sensor text;
+  gap_start timestamptz;
+  gap_end   timestamptz;
+  removed   integer := 0;
+  blanked   integer := 0;
+BEGIN
+  IF to_regclass('best.house_sensors') IS NULL OR to_regclass('best.hourly') IS NULL THEN
+    RAISE NOTICE 'F8 skipped: no best-estimate layer in this copy';
+    RETURN;
+  END IF;
+  SELECT sensor_id INTO target_sensor FROM best.house_sensors WHERE metric = 'temperature';
+  IF target_sensor IS NULL THEN
+    RAISE EXCEPTION 'the layer names no outdoor temperature sensor for fixture F8';
+  END IF;
+
+  gap_start := date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles')::timestamp
+                 AT TIME ZONE 'America/Los_Angeles'
+               - interval '20 days' + interval '12 hours';
+  gap_end := gap_start + interval '4 hours';
+
+  DELETE FROM sensor_readings
+   WHERE sensor_id = target_sensor
+     AND observed_at >= gap_start
+     AND observed_at <  gap_end;
+  GET DIAGNOSTICS removed = ROW_COUNT;
+
+  -- No reading and no estimate: the shape of the layer's own rows for an
+  -- hour it has nothing for (as its rain rows are where no gauge reported).
+  UPDATE best.hourly
+     SET basis = 'none', source = 'none', value = NULL, lo = NULL, hi = NULL,
+         min_in_hour = NULL, max_in_hour = NULL, n_readings = 0,
+         n_sources = NULL, private_only = false
+   WHERE metric IN ('temperature', 'feels_like')
+     AND hour_start >= gap_start AND hour_start < gap_end;
+  GET DIAGNOSTICS blanked = ROW_COUNT;
+  IF blanked <> 8 THEN
+    RAISE EXCEPTION 'F8 expected to blank 8 layer hours (4 of temperature, 4 of feels-like), blanked %', blanked;
+  END IF;
+
+  INSERT INTO eval_fixtures (fixture_id, detail)
+  VALUES ('F8_partial_day', jsonb_build_object(
+            'gap_start_utc', gap_start,
+            'gap_end_utc', gap_end,
+            'rows_removed', removed,
+            'layer_hours_blanked', blanked))
+  ON CONFLICT (fixture_id) DO UPDATE SET detail = EXCLUDED.detail;
+
+  RAISE NOTICE 'F8: no value for outdoor temperature between % and % (% readings removed, % layer hours blanked)',
+    gap_start, gap_end, removed, blanked;
 END $$;
 
 -- F2: known events at fixed offsets from now (all source='eval_fixture'
