@@ -38,12 +38,23 @@ a transaction that was rolled back.
 | Tool | The sensor is reporting | The sensor is silent in those hours |
 |---|---|---|
 | `latest_observation` | The sensor's own latest reading, with the corrections in force. The layer's hours are not used, so nothing changes. | The layer's newest hour stands in as the estimate only if it began between one and three hours ago. Once the newest hour ended more than two hours ago there is none: `value` is null, `basis` is "none", `sensor_offline` is true, and `observed_at` is when the sensor last reported. |
-| `summarize_period` | The hours past the layer are read from the house's readings one by one: the possible range, the corrections in force, still air judged at each reading. They count as measured or corrected hours. | Those hours have no value. The lowest, highest and average come from the rest of the window, `hours_missing` counts the hours, and `basis` describes only the hours that have values. |
-| `observations_in_range` | The same readings as points, or as buckets made from them on a chart call. | No points: the series stops where the sensor stopped. The summary row is as for `summarize_period`. |
-| `rain_total` | The gauge's own steps, counted as measured. | Those hours add nothing to the total, `hours_missing` counts them, and `gauge_offline` is true. |
+| `summarize_period` | The hours past the layer are read from the house's readings one by one: the possible range, the corrections in force, still air judged at each reading. They count as measured or corrected hours. | Those hours have no value. The lowest, highest and average come from the rest of the window, and `hours_with_values` and `hours_missing` say how it divides. Past an hour and a half without a value the row says so where it cannot be missed: `basis` is "partial", `partial` is true and `coverage` gives the sentence. |
+| `observations_in_range` | The same readings as points, or as buckets made from them on a chart call. | No points: the series stops where the sensor stopped. The summary row carries the same `hours_with_values`, `hours_missing`, `partial` and `coverage` as `summarize_period`, from the same statistics, so the two agree. |
+| `rain_total` | The gauge's own steps, counted as measured. | Those hours add nothing to the total, `hours_missing` counts them, and `gauge_offline` is true. `basis` is the layer's own, so it is never "measured" over hours nobody measured. Past an hour and a half without a value `partial` is true and `coverage` says the total is a floor. |
 
 With a healthy layer the right-hand column does not arise: an hour in which a
 sensor is silent is estimated from nearby stations within the hour.
+
+**The hour and a half.** A figure is called partial when more than 1.5 hours of
+its window have no value. A healthy layer can leave up to about 1 h 25 min
+without one, at the end of a window that reaches the present while a sensor is
+silent: the hour still being built. That state already has its own warning (the
+sensor is offline), so it is allowed. Two missing hours are not, because a
+day's high can sit in two afternoon hours. Zero would be too strict for rain:
+one unknown hour in a month would turn the month's total into a floor. The
+assistant says a partial figure covers only part of the period, and gives a
+partial rain total as "at least"; when nothing is missing its answers are as
+they were. The same number is in all three statements and must stay in step.
 
 **While the nightly rebuild is overdue** and the hourly run still works, the
 layer keeps growing with the corrections and models the last rebuild stored.

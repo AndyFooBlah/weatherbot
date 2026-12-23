@@ -758,7 +758,7 @@ tools:
                                           || trim(trailing '.' from trim(trailing '0' from round((ls.hours_with_values + ls.hours_none)::numeric, 1)::text))
                                           || ' hours in the period. '
                                           || trim(trailing '.' from trim(trailing '0' from round(ls.hours_none::numeric, 1)::text))
-                                          || ' hours have no reading and no estimate, so the real low or high may lie in them.'
+                                          || ' hours have no data at all, so the real low or high may lie in them.'
                                         END,
                    'private_only',      COALESCE(s.private_only, false),
                    -- Why the layer gives nothing: a reading it withholds.
@@ -943,7 +943,7 @@ tools:
                || trim(trailing '.' from trim(trailing '0' from round((h.hours_measured + h.hours_corrected + h.hours_estimated + h.hours_none)::numeric, 1)::text))
                || ' hours in the period. '
                || trim(trailing '.' from trim(trailing '0' from round(h.hours_none::numeric, 1)::text))
-               || ' hours have no reading and no estimate, so the real low or high may lie in them.'
+               || ' hours have no data at all, so the real low or high may lie in them.'
              END                                   AS coverage
         FROM ask a
        CROSS JOIN LATERAL best.period_stats(a.from_ts, a.to_ts) h
@@ -1183,7 +1183,7 @@ tools:
                || trim(trailing '.' from trim(trailing '0' from round((extract(epoch FROM w.to_ts - w.from_ts) / 3600.0)::numeric, 1)::text))
                || ' hours in the window. '
                || trim(trailing '.' from trim(trailing '0' from round(l.hours_unknown::numeric, 1)::text))
-               || ' hours have no gauge reading and no estimate, and any rain in them is not counted.'
+               || ' hours have no rain data at all, and any rain in them is not counted.'
              END                                                  AS coverage,
              -- The window, cut at the present, runs more than 20 minutes
              -- past the gauge's last reading. Those are the 20 minutes the
