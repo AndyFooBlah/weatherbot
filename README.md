@@ -10,6 +10,7 @@ Production. The full stack is live:
 
 - **Cloud SQL Postgres** holds ~190k observations spanning ~2 years, dual-written to a wide `observations` table (canonical) and a narrow `sensors` / `sensor_readings` / `polls` schema that the tools read, with a tracked migration system.
 - **Cloud Run Job** `weatherbot-sync` runs every 5 minutes via Cloud Scheduler, keeping the DB within ~5 min of live AWN data. Catches up automatically after outages up to 24h.
+- **Cloud Run Job** `weatherbot-outage-report` mails a report every morning: sensor gaps over the last 24 hours and, only when something is wrong, the state of the best-estimate layer the read tools answer from. See [docs/outage-report.md](docs/outage-report.md).
 - **Cloud Run service** `weatherbot-toolbox` (private, IAM-gated) speaks MCP and exposes 7 tools: `list_stations`, `latest_observation`, `observations_in_range`, `summarize_period`, `list_sensors`, `list_unmonitored`, plus `ask_data` backed by Gemini Data Analytics' QueryData.
 - **Python ADK agent** at `agent/weatherbot_agent/` remains usable for local dev (`bash agent/run-agent.sh`) but is no longer the production agent surface — that role moved to weatherbot-app + Gemini Live.
 

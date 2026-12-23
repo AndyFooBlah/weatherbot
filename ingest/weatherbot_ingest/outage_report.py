@@ -8,6 +8,12 @@ The backyard sensor array periodically loses its RF link to the base
 station, leaving multi-hour gaps where no reading was captured. This
 report surfaces those outages within a day instead of weeks later.
 
+It also watches the best-estimate layer (schema `best`), which the read
+tools answer the outdoor weather from and which a separate job builds.
+When that layer is behind, was not rebuilt overnight, or is short of rows,
+the report gains a section saying so. On a healthy day it says nothing
+about the layer (see "The best-estimate layer" below).
+
 Gmail sending reuses the OAuth2 refresh-token pattern (client id/secret +
 refresh token in Secret Manager). See docs/gmail-report-setup.md for the
 one-time setup that produces the refresh token.
@@ -181,6 +187,201 @@ def find_gaps(hours_back: int = 24) -> tuple[list[Gap], list[SensorCoverage]]:
     return gaps, coverage
 
 
+# ─── The best-estimate layer ────────────────────────────────────────────
+#
+# The read tools (latest_observation, summarize_period, observations_in_range,
+# rain_total) answer the house's outdoor weather from the best-estimate layer:
+# the tables and functions of schema `best`, built by a separate job. An
+# hourly run at about 25 past extends the layer to the top of the hour, and a
+# nightly run at about 1:45 AM local rebuilds it and refits its models. Each
+# run checks what it wrote and commits nothing if a check fails, so a run that
+# failed looks the same as a run that never happened: the layer's state row
+# (best.build_state, read through best.status) does not advance.
+#
+# The tools keep answering while the layer is stale; what they do is spelled
+# out in the *_MEANWHILE sentences below, which the report prints beside each
+# fault. Those sentences describe the tool statements in agent/toolbox.yaml
+# and the layer's functions; change them when either changes.
+
+# How far behind the present the end of the layer's newest hour may be. A
+# healthy layer is at most 1 h 25 min behind (the run at 25 past covers the
+# hour that ended at the top of it), and one missed hourly run makes that
+# 2 h 25 min. "About two hours" with a quarter hour to spare: the report runs
+# on the hour, when exactly one missed run leaves the layer 2 h 00 min behind,
+# and a single run that the next one makes good is not worth a warning.
+LAYER_MAX_LAG = timedelta(hours=2, minutes=15)
+
+# How old the last completed nightly rebuild may be: a day, and two hours for
+# a rebuild that starts late or runs long. At the 8 AM report a healthy
+# rebuild is about six hours old, and one missed night makes it thirty.
+LAYER_REBUILD_MAX_AGE = timedelta(hours=26)
+
+# What best.current has returned since it was built: the eight outdoor
+# metrics latest_observation takes from it, and the last hour's rain. More
+# rows than these are fine; one of these missing is a fault.
+LAYER_CURRENT_METRICS = (
+    "temperature",
+    "humidity",
+    "dew_point",
+    "feels_like",
+    "pressure",
+    "wind_speed",
+    "wind_gust",
+    "wind_direction",
+    "rain_last_hour",
+)
+
+# What the tools do while the layer is behind. Past the layer's newest hour,
+# best.period_stats and best.series read the house's readings one by one
+# (possible range, the corrections in force, still air judged per reading),
+# and best.rain_window counts the gauge's own steps. An hour past the layer
+# in which the sensor is also silent has no estimate: the period functions
+# leave it out and count it in hours_missing, and best.current_at, whose
+# fallback is a layer hour that began one to three hours ago, returns no
+# value (basis "none") for a silent sensor.
+LAYER_BEHIND_MEANWHILE = (
+    "Until it catches up, answers for those hours come from the house's own "
+    "readings. Where an outdoor sensor is also offline there is no estimate "
+    "for them: current conditions give no value, and a period's low, high "
+    "and average come from the hours that have readings."
+)
+
+# The hourly run extends the layer with the corrections and the models that
+# the last rebuild stored. Sensor faults are looked for only in the rebuild.
+LAYER_REBUILD_MEANWHILE = (
+    "The hourly run keeps extending the record with the corrections and "
+    "models of that rebuild, so a sensor fault that began since then is not "
+    "caught, and estimates rest on the older fit."
+)
+
+# latest_observation takes a house sensor's value from the layer only when
+# best.current_at has a row for its metric; without one it returns the
+# sensor's own latest reading, as it does for every sensor outside the layer.
+LAYER_CURRENT_MEANWHILE = (
+    "For those, current conditions fall back to the sensor's own latest "
+    "reading, without the record's corrections or its estimate when the "
+    "sensor is offline."
+)
+
+
+@dataclass
+class LayerState:
+    """What the report reads about the layer, as of one moment."""
+
+    # End of the newest hour the layer holds for temperature. The read tools
+    # take the layer's reach from these rows, not from the state row.
+    newest_hour_end: datetime | None
+    hourly_computed_at: datetime | None  # when a run last extended the layer
+    rebuilt_at: datetime | None  # when a nightly rebuild last completed
+    current_metrics: list[str]  # the metrics best.current returns right now
+
+
+@dataclass
+class LayerFault:
+    text: str  # what is wrong, as the report says it
+    meanwhile: str  # what the read tools do until it is put right
+
+
+def read_layer_state() -> LayerState:
+    """Read the layer's reach, its state row and best.current. Reads only."""
+    with connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT max(hour_start) + interval '1 hour' "
+            "FROM best.hourly WHERE metric = 'temperature'"
+        )
+        row = cur.fetchone()
+        newest_hour_end = row[0] if row else None
+        cur.execute("SELECT hourly_computed_at, rebuilt_at FROM best.status")
+        row = cur.fetchone()
+        hourly_computed_at, rebuilt_at = row if row else (None, None)
+        cur.execute("SELECT metric FROM best.current")
+        current_metrics = sorted(r[0] for r in cur.fetchall())
+    return LayerState(
+        newest_hour_end=newest_hour_end,
+        hourly_computed_at=hourly_computed_at,
+        rebuilt_at=rebuilt_at,
+        current_metrics=current_metrics,
+    )
+
+
+def _fmt_local(dt: datetime) -> str:
+    return dt.astimezone(ZoneInfo(LOCAL_TZ)).strftime("%a %b %-d, %-I:%M %p")
+
+
+def layer_faults(state: LayerState, now: datetime) -> list[LayerFault]:
+    """What is wrong with the layer as of `now`. Empty when all is well."""
+    faults: list[LayerFault] = []
+
+    def hours(delta: timedelta) -> str:
+        return f"{delta.total_seconds() / 3600:.1f}h"
+
+    if state.newest_hour_end is None:
+        faults.append(
+            LayerFault("It holds no hours at all.", LAYER_BEHIND_MEANWHILE)
+        )
+    elif now - state.newest_hour_end > LAYER_MAX_LAG:
+        ran = (
+            f" The hourly run last wrote {_fmt_local(state.hourly_computed_at)}."
+            if state.hourly_computed_at
+            else " The hourly run has never written."
+        )
+        faults.append(
+            LayerFault(
+                f"It is behind: its newest hour ended "
+                f"{_fmt_local(state.newest_hour_end)}, "
+                f"{hours(now - state.newest_hour_end)} ago "
+                f"(normally under 1.5h).{ran}",
+                LAYER_BEHIND_MEANWHILE,
+            )
+        )
+
+    if state.rebuilt_at is None:
+        faults.append(
+            LayerFault(
+                "The nightly rebuild has never completed.",
+                LAYER_REBUILD_MEANWHILE,
+            )
+        )
+    elif now - state.rebuilt_at > LAYER_REBUILD_MAX_AGE:
+        faults.append(
+            LayerFault(
+                f"The nightly rebuild last completed "
+                f"{_fmt_local(state.rebuilt_at)}, "
+                f"{hours(now - state.rebuilt_at)} ago. It runs every night, "
+                f"and a rebuild that fails its own checks writes nothing.",
+                LAYER_REBUILD_MEANWHILE,
+            )
+        )
+
+    missing = [m for m in LAYER_CURRENT_METRICS if m not in state.current_metrics]
+    if missing:
+        faults.append(
+            LayerFault(
+                f"Current conditions have no row for: {', '.join(missing)}.",
+                LAYER_CURRENT_MEANWHILE,
+            )
+        )
+
+    return faults
+
+
+def check_layer(now: datetime | None = None) -> list[LayerFault]:
+    """The layer's faults right now. Never raises: the sensor report goes
+    out whatever state the layer is in, and a layer that cannot be read at
+    all is itself the fault to report."""
+    try:
+        return layer_faults(read_layer_state(), now or datetime.now(timezone.utc))
+    except Exception as exc:  # noqa: BLE001 - any failure to read is the finding
+        return [
+            LayerFault(
+                f"It could not be read ({type(exc).__name__}: {str(exc)[:200]}).",
+                "The read tools read the same tables: if the cause is there, "
+                "their answers for the outdoor weather fail too.",
+            )
+        ]
+
+
 @dataclass
 class GapGroup:
     """One outage window affecting one or more sensors at a location.
@@ -224,9 +425,18 @@ def group_gaps(gaps: list[Gap]) -> list[GapGroup]:
 
 
 def build_report(
-    gaps: list[Gap], coverage: list[SensorCoverage], hours_back: int
+    gaps: list[Gap],
+    coverage: list[SensorCoverage],
+    hours_back: int,
+    layer: list[LayerFault] | None = None,
 ) -> tuple[str, str, str]:
-    """Return (subject, text_body, html_body)."""
+    """Return (subject, text_body, html_body).
+
+    `layer` is what is wrong with the best-estimate layer (layer_faults).
+    Empty or None, the report is exactly the sensor report: it says nothing
+    about the layer on a healthy day.
+    """
+    layer = layer or []
     groups = group_gaps(gaps)
     n_gaps = len(groups)  # count distinct outage windows, not per-sensor rows
     total_lost = sum(g.readings_lost * g.sensor_count for g in groups)
@@ -238,6 +448,14 @@ def build_report(
         subject = f"weatherbot: {len(ongoing)} sensor(s) OFFLINE now, {n_gaps} gap(s) in {hours_back}h"
     else:
         subject = f"weatherbot: {n_gaps} sensor gap(s) in last {hours_back}h"
+    if layer:
+        # The layer leads: with it stale, "all sensors healthy ✓" alone
+        # would read as an all-clear.
+        sensors = "all sensors healthy" if n_gaps == 0 else subject[len("weatherbot: "):]
+        subject = f"weatherbot: best-estimate record needs attention; {sensors}"
+
+    # What the read tools do meanwhile, once per kind of fault.
+    meanwhile = list(dict.fromkeys(f.meanwhile for f in layer if f.meanwhile))
 
     def fmt(dt: datetime) -> str:
         return dt.strftime("%a %b %-d, %-I:%M %p")
@@ -251,6 +469,11 @@ def build_report(
 
     # ---- text ----
     lines = [f"Weatherbot sensor-outage report — last {hours_back} hours", ""]
+    if layer:
+        lines.append("⚠ BEST-ESTIMATE RECORD (what the assistant and the displays answer from):")
+        lines += [f"  • {f.text}" for f in layer]
+        lines += [f"  Meanwhile: {m}" for m in meanwhile]
+        lines.append("")
     if not groups:
         lines.append("No gaps over 15 minutes on any active reliable sensor. ✓")
     else:
@@ -286,6 +509,14 @@ def build_report(
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     html = [f"<h2>Weatherbot outage report — last {hours_back}h</h2>"]
+    if layer:
+        html.append(
+            "<p style='color:#b00'><b>⚠ Best-estimate record</b> "
+            "(what the assistant and the displays answer from):</p><ul>"
+        )
+        html += [f"<li>{esc(f.text)}</li>" for f in layer]
+        html.append("</ul>")
+        html += [f"<p>Meanwhile: {esc(m)}</p>" for m in meanwhile]
     if not groups:
         html.append("<p>✅ No gaps over 15 minutes on any active reliable sensor.</p>")
     else:
@@ -363,7 +594,9 @@ def send_email(subject: str, text_body: str, html_body: str) -> None:
 def run(hours_back: int = 24, send: bool = False) -> str:
     """Generate the report; email it when send=True, else return the text."""
     gaps, coverage = find_gaps(hours_back)
-    subject, text_body, html_body = build_report(gaps, coverage, hours_back)
+    subject, text_body, html_body = build_report(
+        gaps, coverage, hours_back, layer=check_layer()
+    )
     if send:
         send_email(subject, text_body, html_body)
     return f"{subject}\n\n{text_body}"
