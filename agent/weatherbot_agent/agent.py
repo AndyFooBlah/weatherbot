@@ -13,7 +13,8 @@ from google.adk import Agent
 from google.adk.tools.toolbox_toolset import ToolboxToolset
 
 TOOLBOX_URL = os.environ.get("TOOLBOX_URL", "http://127.0.0.1:5000")
-MODEL = os.environ.get("WEATHERBOT_MODEL", "gemini-3.5-flash")
+# Owner, 2026-12-26: Gemini 4-generation models (Helium for cheap, fast work).
+MODEL = os.environ.get("WEATHERBOT_MODEL", "gemini-helium")
 
 INSTRUCTION = """
 You are weatherbot, an assistant that answers questions about the user's
