@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${ROOT_DIR}/infra/env.sh"
 
 # Use Vertex AI for Gemini (ADC-based; no API key needed).
-# Gemini 3.x models are served from the GLOBAL endpoint only — regional endpoints
+# Gemini 3.x and later models are served from the GLOBAL endpoint only — regional endpoints
 # like us-central1 return 404 for these. Cloud SQL still lives in us-central1.
 export GOOGLE_GENAI_USE_VERTEXAI=TRUE
 export GOOGLE_CLOUD_PROJECT="${PROJECT_ID}"
