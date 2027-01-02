@@ -24,8 +24,19 @@ subject line, when one of these holds:
 | Current conditions are short of rows | `best.current` lacks one of the nine metrics it has returned since it was built. | `latest_observation` takes a metric from the layer only when the layer has a row for it. |
 | The layer cannot be read | Any error while reading the three things above. | The sensor report must still go out, and the read tools read the same tables. |
 
-On a healthy day the report says nothing about the layer and reads exactly as it
-did before these checks existed. A test holds it to that, character for character.
+**The morning's looks for fog, only when one is missing.** A separate job looks for
+fog at the house every morning and posts an entry for each look to
+`fcst.fog_look_inbox`. Two of the looks are due before sunrise every day, and each
+posts an entry even when it was skipped or failed. So no entry at all from one of
+them by report time means the job did not report, and the report adds a section and
+changes its subject line. A skipped or failed look is not a missing one. A look
+that was never heard of is taken to be unused. Before 7:30 AM local, when the
+looks may still be on their way, a run judges the day before. If the record cannot
+be read, the report says so and still goes out.
+
+On a healthy day the report says nothing about the layer or the looks, and reads
+exactly as it did before these checks existed. A test holds it to that, character
+for character.
 
 ## What the read tools do while the layer is behind
 
