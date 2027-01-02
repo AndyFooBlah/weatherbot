@@ -1,5 +1,5 @@
-"""The daily outage report: the best-estimate layer's faults, and that a
-healthy day's report is unchanged. Made-up sensors and dates; no database.
+"""The daily outage report: the best-estimate layer's faults, the morning's
+looks for fog, and that a healthy day's report is unchanged. Made-up sensors and dates; no database.
 
 Run from ingest/:  uv run python -m unittest discover -s tests -v
 """
@@ -7,7 +7,7 @@ Run from ingest/:  uv run python -m unittest discover -s tests -v
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -156,11 +156,68 @@ class CheckLayer(unittest.TestCase):
             self.assertEqual(r.check_layer(REPORT_TIME), [])
 
 
+TODAY = date(2026, 3, 10)
+YESTERDAY = date(2026, 3, 9)
+
+
+def look(heard: bool = True, last_heard: date | None = YESTERDAY, usual_time: time | None = time(6, 31, 40)) -> r.FogLook:
+    return r.FogLook(heard, last_heard, usual_time if last_heard else None)
+
+
+class FogLooks(unittest.TestCase):
+    def test_a_morning_with_both_looks_has_no_faults(self):
+        self.assertEqual(r.fog_look_faults([look(), look()], TODAY, TODAY), [])
+
+    def test_a_missing_look_is_named_by_its_time(self):
+        first = look(heard=False, usual_time=time(6, 1, 50))
+        self.assertEqual(
+            r.fog_look_faults([first, look()], TODAY, TODAY),
+            ["Nothing came from this morning's look for fog at about 6:00 AM. It was last heard of on Mon Mar 9."],
+        )
+
+    def test_both_missing_are_two_faults_in_order(self):
+        faults = r.fog_look_faults(
+            [look(heard=False, usual_time=time(6, 0)), look(heard=False)], TODAY, TODAY)
+        self.assertEqual(len(faults), 2)
+        self.assertIn("6:00 AM", faults[0])
+        self.assertIn("6:30 AM", faults[1])
+
+    def test_a_look_never_heard_of_is_not_in_use(self):
+        self.assertEqual(r.fog_look_faults([look(heard=False, last_heard=None)], TODAY, TODAY), [])
+
+    def test_a_look_silent_for_days_says_since_when(self):
+        (fault,) = r.fog_look_faults([look(heard=False, last_heard=date(2026, 3, 6))], TODAY, TODAY)
+        self.assertTrue(fault.endswith("It was last heard of on Fri Mar 6."))
+
+    def test_the_time_rounds_over_the_hour(self):
+        (fault,) = r.fog_look_faults([look(heard=False, usual_time=time(5, 58))], TODAY, TODAY)
+        self.assertIn("about 6:00 AM", fault)
+
+    def test_a_report_before_the_looks_are_in_judges_the_day_before(self):
+        self.assertEqual(r.fog_morning(REPORT_TIME), TODAY)
+        self.assertEqual(r.fog_morning(at(10, 7, 30)), TODAY)
+        self.assertEqual(r.fog_morning(at(10, 7, 29)), YESTERDAY)
+        (fault,) = r.fog_look_faults([look(heard=False)], YESTERDAY, TODAY)
+        self.assertIn("yesterday morning's look", fault)
+
+    def test_reads_the_morning_then_judges(self):
+        with mock.patch.object(r, "read_fog_looks", return_value=[look(), look(heard=False)]) as read:
+            self.assertEqual(len(r.check_fog_looks(REPORT_TIME)), 1)
+        read.assert_called_once_with(TODAY)
+
+    def test_looks_that_cannot_be_read_are_a_fault_not_a_crash(self):
+        with mock.patch.object(r, "read_fog_looks", side_effect=RuntimeError("no such table")):
+            self.assertEqual(
+                r.check_fog_looks(REPORT_TIME),
+                ["The record of the looks could not be read (RuntimeError: no such table)."],
+            )
+
+
 class ReportText(unittest.TestCase):
     def test_a_healthy_day_reads_exactly_as_before(self):
-        for layer in (None, []):
+        for nothing in (None, []):
             self.assertEqual(
-                r.build_report([], COVERAGE[:1], 24, layer=layer),
+                r.build_report([], COVERAGE[:1], 24, layer=nothing, fog=nothing),
                 (golden.HEALTHY_SUBJECT, golden.HEALTHY_TEXT, golden.HEALTHY_HTML),
             )
         self.assertEqual(
@@ -170,13 +227,42 @@ class ReportText(unittest.TestCase):
 
     def test_sensor_gaps_read_exactly_as_before_when_the_layer_is_healthy(self):
         self.assertEqual(
-            r.build_report(GAPS, COVERAGE, 24, layer=[]),
+            r.build_report(GAPS, COVERAGE, 24, layer=[], fog=[]),
             (golden.GAPS_SUBJECT, golden.GAPS_TEXT, golden.GAPS_HTML),
         )
 
     def test_a_healthy_report_does_not_mention_the_layer(self):
         for part in r.build_report(GAPS, COVERAGE, 24, layer=[]):
             self.assertNotIn("best-estimate", part.lower())
+
+    def test_a_healthy_report_does_not_mention_fog(self):
+        for part in r.build_report(GAPS, COVERAGE, 24, fog=[]):
+            self.assertNotIn("fog", part.lower())
+
+    def test_a_missing_fog_look_leads_the_report(self):
+        faults = r.fog_look_faults([look(heard=False)], TODAY, TODAY)
+        subject, text, html = r.build_report([], COVERAGE[:1], 24, fog=faults)
+        self.assertEqual(subject, "weatherbot: morning fog looks need attention; all sensors healthy")
+        head, _, rest = golden.HEALTHY_TEXT.partition("\n\n")
+        self.assertEqual(text, f"{head}\n\n⚠ MORNING LOOKS FOR FOG:\n  • {faults[0]}\n\n{rest}")
+        h_head, _, h_rest = golden.HEALTHY_HTML.partition("\n")
+        self.assertEqual(
+            html,
+            f"{h_head}\n<p style='color:#b00'><b>⚠ Morning looks for fog:</b></p><ul>\n"
+            f"<li>{faults[0]}</li>\n</ul>\n{h_rest}",
+        )
+
+    def test_a_stale_layer_and_a_missing_look_both_lead(self):
+        layer = r.layer_faults(state(rebuilt_at=at(9, 1, 48)), REPORT_TIME)
+        fog = r.fog_look_faults([look(heard=False)], TODAY, TODAY)
+        subject, text, _ = r.build_report(GAPS, COVERAGE, 24, layer=layer, fog=fog)
+        self.assertEqual(
+            subject,
+            "weatherbot: best-estimate record needs attention; morning fog looks need attention; "
+            "1 sensor(s) OFFLINE now, 2 gap(s) in 24h",
+        )
+        self.assertLess(text.index("BEST-ESTIMATE RECORD"), text.index("MORNING LOOKS FOR FOG"))
+        self.assertTrue(text.endswith(golden.GAPS_TEXT.partition("\n\n")[2]))
 
     def test_a_stale_layer_leads_the_report(self):
         stopped = state(newest_hour_end=at(9, 23), hourly_computed_at=at(9, 23, 22))
@@ -234,17 +320,20 @@ class Run(unittest.TestCase):
         with (
             mock.patch.object(r, "find_gaps", return_value=([], COVERAGE[:1])),
             mock.patch.object(r, "check_layer", return_value=r.layer_faults(stopped, REPORT_TIME)),
+            mock.patch.object(r, "check_fog_looks", return_value=["Nothing came."]),
             mock.patch.object(r, "send_email") as send,
         ):
             out = r.run(hours_back=24, send=False)
         send.assert_not_called()
-        self.assertTrue(out.startswith("weatherbot: best-estimate record needs attention; all sensors healthy\n\n"))
+        self.assertTrue(out.startswith("weatherbot: best-estimate record needs attention; morning fog looks need attention; all sensors healthy\n\n"))
         self.assertIn("BEST-ESTIMATE RECORD", out)
+        self.assertIn("  • Nothing came.", out)
 
     def test_run_on_a_healthy_day_is_the_sensor_report(self):
         with (
             mock.patch.object(r, "find_gaps", return_value=([], COVERAGE[:1])),
             mock.patch.object(r, "check_layer", return_value=[]),
+            mock.patch.object(r, "check_fog_looks", return_value=[]),
         ):
             out = r.run(hours_back=24, send=False)
         self.assertEqual(out, f"{golden.HEALTHY_SUBJECT}\n\n{golden.HEALTHY_TEXT}")

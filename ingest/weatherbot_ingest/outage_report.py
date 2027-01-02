@@ -14,6 +14,11 @@ When that layer is behind, was not rebuilt overnight, or is short of rows,
 the report gains a section saying so. On a healthy day it says nothing
 about the layer (see "The best-estimate layer" below).
 
+And it watches that the morning's looks for fog were heard of (schema
+`fcst`, filled by a separate job): a look from which nothing came gets a
+section too, and a normal morning says nothing (see "The morning's looks
+for fog" below).
+
 Gmail sending reuses the OAuth2 refresh-token pattern (client id/secret +
 refresh token in Secret Manager). See docs/gmail-report-setup.md for the
 one-time setup that produces the refresh token.
@@ -24,7 +29,7 @@ from __future__ import annotations
 import base64
 import os
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
@@ -382,6 +387,117 @@ def check_layer(now: datetime | None = None) -> list[LayerFault]:
         ]
 
 
+# ─── The morning's looks for fog ────────────────────────────────────────
+#
+# A separate job looks for fog at the house every morning and posts an entry
+# for each look to fcst.fog_look_inbox. Two of the looks are due before
+# sunrise every day, each at a set height of the sun, and each posts an entry
+# of some status even when it was skipped or failed. So a morning with no
+# entry at all from one of them was not reported on: a fault on the job's
+# side, which would otherwise read like a morning with nothing to see.
+
+FOG_PLACE = "home"
+FOG_LOOK_KIND = "predawn"
+FOG_DAILY_LOOKS = (-16.0, -10.0)  # the sun's height, in degrees, in order of time
+
+# When both looks' entries are in, by the local clock, whatever the season.
+# The later look falls latest just before the clocks go back in November, at
+# about 6:50 AM. A report made earlier than this judges the day before.
+FOG_LOOKS_IN_BY = time(7, 30)
+
+
+@dataclass
+class FogLook:
+    """What was heard of one daily look, as of one morning."""
+
+    heard: bool  # an entry of any status came for the morning
+    last_heard: date | None  # the latest earlier morning with an entry
+    usual_time: time | None  # local time of the look when it was last taken
+
+
+def read_fog_looks(morning: date) -> list[FogLook]:
+    """What came of each daily look for `morning`, in order. Reads only."""
+    tz = ZoneInfo(LOCAL_TZ)
+    looks: list[FogLook] = []
+    with connect() as conn:
+        cur = conn.cursor()
+        for height in FOG_DAILY_LOOKS:
+            # An entry holds the height it was due at and when it began. A
+            # skipped one holds its quarter-hour slot instead, which can be
+            # early, so the usual time is that of the last look really taken.
+            cur.execute(
+                """
+                SELECT local_date,
+                       min(start_utc::timestamptz),
+                       min(start_utc::timestamptz)
+                         FILTER (WHERE look->>'status' <> 'skipped')
+                  FROM fcst.fog_look_inbox
+                 WHERE place_id = %s
+                   AND local_date <= %s
+                   AND look->>'kind' = %s
+                   AND (look->>'look')::float8 = %s
+                 GROUP BY local_date
+                 ORDER BY local_date DESC
+                 LIMIT 15
+                """,
+                (FOG_PLACE, morning, FOG_LOOK_KIND, height),
+            )
+            rows = cur.fetchall()
+            earlier = [row for row in rows if row[0] < morning]
+            taken = [row[2] for row in earlier if row[2] is not None]
+            usual = taken[0] if taken else earlier[0][1] if earlier else None
+            looks.append(
+                FogLook(
+                    heard=any(row[0] == morning for row in rows),
+                    last_heard=earlier[0][0] if earlier else None,
+                    usual_time=usual.astimezone(tz).time() if usual else None,
+                )
+            )
+    return looks
+
+
+def fog_morning(now: datetime) -> date:
+    """The latest morning whose looks are in."""
+    local = now.astimezone(ZoneInfo(LOCAL_TZ))
+    if local.time() >= FOG_LOOKS_IN_BY:
+        return local.date()
+    return local.date() - timedelta(days=1)
+
+
+def fog_look_faults(looks: list[FogLook], morning: date, today: date) -> list[str]:
+    """One sentence for each daily look from which nothing came. A look that
+    was never heard of is not in use, and is no fault."""
+    whose = "this morning's" if morning == today else "yesterday morning's"
+    faults: list[str] = []
+    for look in looks:
+        if look.heard or look.last_heard is None:
+            continue
+        # To the nearest five minutes: the look moves with the sun.
+        minutes = 5 * round((look.usual_time.hour * 60 + look.usual_time.minute) / 5)
+        about = datetime.combine(morning, time(0)) + timedelta(minutes=minutes)
+        faults.append(
+            f"Nothing came from {whose} look for fog at about "
+            f"{about.strftime('%-I:%M %p')}. It was last heard of on "
+            f"{look.last_heard.strftime('%a %b %-d')}."
+        )
+    return faults
+
+
+def check_fog_looks(now: datetime | None = None) -> list[str]:
+    """The fog looks' faults right now. Never raises, for the same reason as
+    check_layer."""
+    now = now or datetime.now(timezone.utc)
+    morning = fog_morning(now)
+    try:
+        today = now.astimezone(ZoneInfo(LOCAL_TZ)).date()
+        return fog_look_faults(read_fog_looks(morning), morning, today)
+    except Exception as exc:  # noqa: BLE001 - any failure to read is the finding
+        return [
+            f"The record of the looks could not be read "
+            f"({type(exc).__name__}: {str(exc)[:200]})."
+        ]
+
+
 @dataclass
 class GapGroup:
     """One outage window affecting one or more sensors at a location.
@@ -429,14 +545,17 @@ def build_report(
     coverage: list[SensorCoverage],
     hours_back: int,
     layer: list[LayerFault] | None = None,
+    fog: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """Return (subject, text_body, html_body).
 
-    `layer` is what is wrong with the best-estimate layer (layer_faults).
-    Empty or None, the report is exactly the sensor report: it says nothing
-    about the layer on a healthy day.
+    `layer` is what is wrong with the best-estimate layer (layer_faults),
+    and `fog` what is wrong with the morning's looks for fog
+    (fog_look_faults). With both empty or None, the report is exactly the
+    sensor report: it says nothing about either on a healthy day.
     """
     layer = layer or []
+    fog = fog or []
     groups = group_gaps(gaps)
     n_gaps = len(groups)  # count distinct outage windows, not per-sensor rows
     total_lost = sum(g.readings_lost * g.sensor_count for g in groups)
@@ -448,11 +567,16 @@ def build_report(
         subject = f"weatherbot: {len(ongoing)} sensor(s) OFFLINE now, {n_gaps} gap(s) in {hours_back}h"
     else:
         subject = f"weatherbot: {n_gaps} sensor gap(s) in last {hours_back}h"
-    if layer:
-        # The layer leads: with it stale, "all sensors healthy ✓" alone
-        # would read as an all-clear.
+    if layer or fog:
+        # These lead: with the layer stale or a look missing, "all sensors
+        # healthy ✓" alone would read as an all-clear.
+        leads = []
+        if layer:
+            leads.append("best-estimate record needs attention")
+        if fog:
+            leads.append("morning fog looks need attention")
         sensors = "all sensors healthy" if n_gaps == 0 else subject[len("weatherbot: "):]
-        subject = f"weatherbot: best-estimate record needs attention; {sensors}"
+        subject = f"weatherbot: {'; '.join([*leads, sensors])}"
 
     # What the read tools do meanwhile, once per kind of fault.
     meanwhile = list(dict.fromkeys(f.meanwhile for f in layer if f.meanwhile))
@@ -473,6 +597,10 @@ def build_report(
         lines.append("⚠ BEST-ESTIMATE RECORD (what the assistant and the displays answer from):")
         lines += [f"  • {f.text}" for f in layer]
         lines += [f"  Meanwhile: {m}" for m in meanwhile]
+        lines.append("")
+    if fog:
+        lines.append("⚠ MORNING LOOKS FOR FOG:")
+        lines += [f"  • {f}" for f in fog]
         lines.append("")
     if not groups:
         lines.append("No gaps over 15 minutes on any active reliable sensor. ✓")
@@ -517,6 +645,10 @@ def build_report(
         html += [f"<li>{esc(f.text)}</li>" for f in layer]
         html.append("</ul>")
         html += [f"<p>Meanwhile: {esc(m)}</p>" for m in meanwhile]
+    if fog:
+        html.append("<p style='color:#b00'><b>⚠ Morning looks for fog:</b></p><ul>")
+        html += [f"<li>{esc(f)}</li>" for f in fog]
+        html.append("</ul>")
     if not groups:
         html.append("<p>✅ No gaps over 15 minutes on any active reliable sensor.</p>")
     else:
@@ -595,7 +727,7 @@ def run(hours_back: int = 24, send: bool = False) -> str:
     """Generate the report; email it when send=True, else return the text."""
     gaps, coverage = find_gaps(hours_back)
     subject, text_body, html_body = build_report(
-        gaps, coverage, hours_back, layer=check_layer()
+        gaps, coverage, hours_back, layer=check_layer(), fog=check_fog_looks()
     )
     if send:
         send_email(subject, text_body, html_body)
